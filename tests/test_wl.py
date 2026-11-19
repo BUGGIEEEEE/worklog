@@ -3098,7 +3098,7 @@ class AutoConnectTest(Base):
                      "제약 문장을 본문에 옮겨 적지 않는다", "기록이 바뀌었습니다", "소스 코드를 읽을 필요는 없다", "작업 선택 — 사용자가 지정한다"):
             self.assertNotIn(gone, wl.SAVE_HELP)                                                # 규칙과 겹치는 9줄·거부 처리·명령 목록
         tail = wl.SAVE_HELP.split("\n}\n", 1)[1].split("\n")
-        self.assertEqual(len(tail), 5)                                                          # 2.38.0 U42: closed_topics 한 줄
+        self.assertEqual(len(tail), 7)                                                          # 2.38.0 U42: closed_topics 한 줄. 2.39.0 U44: 결과 두 줄
         self.assertTrue(tail[-1].startswith("명령: works(JSON 목록) · use <id> --quote · new-work"))  # 명령 목록 한 줄
         for back in ("id는 제목의 영문·숫자 슬러그, 한글만·숫자만이면 work·work-2", "show [--work <id>](현재 작업이 없으면 목록)",
                      "archive/reopen <id>(COMPLETED/ACTIVE로)", '"artifacts_moved": {',            # 2.26.0 (F09): 되살린 안내
@@ -4814,7 +4814,9 @@ class Release2300Test(Base):
         self.ok(self.close(ids="D1", label="v1", note="표"))
         out = self.ok(run(self.root, "save", {"type": "RESULT", "summary": "a", "artifacts": [{"path": "a.md"}],
                                               "check": {"D2": "'제목은 굵게 쓴다'"}}))                  # 닫힌 D1은 check 대상 아님
-        self.assertEqual(out["decisions"], ["D2: 제목은 굵게 [U]"])
+        self.assertNotIn("decisions_changed", out)                                                     # 2.39.0: 결정을 더하지 않은 save
+        self.assertEqual(out["open_decisions"], 1)                                                     # 닫힌 D1은 세지 않는다
+        self.assertNotIn("decisions", out)
         self.assertEqual(self.events()[-1]["check"], {"D2": "'제목은 굵게 쓴다'"})
         self.ok(run(self.root, "reopen", extra=["--closed", "v1"]))
         self.refused(run(self.root, "save", {"type": "RESULT", "summary": "b", "artifacts": [{"path": "a.md"}],
@@ -4908,7 +4910,7 @@ class Release2300Test(Base):
             self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": f"새 {tool}"}, session="s2"))
             text = ctx(tool, self.home(inject_limit=conf), f"{tool}1")
             line = next(x for x in text.splitlines() if x.startswith("[Worklog 생략]"))
-            self.assertEqual(line, f"[Worklog 생략] 주입 상한({unit})을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인")
+            self.assertTrue(line.startswith(f"[Worklog 생략] 주입 상한({unit})을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인 (접은 뒤 "), line)  # 2.39.0: 상한의 90% 이상이라 크기 안내가 붙는다
             self.assertNotIn("- D5: 결정 5", text)                                                       # 오래된 열린 결정부터
             self.assertIn("- D11: 결정 11", text)
             self.assertIn("- D1: Map: README를 먼저 본다", text.split("## 유효 결정")[1])                  # Map 보호(목록에도 남음)
@@ -6580,3 +6582,609 @@ class Release2380U41Test(Base):
         self.record(["./STATE"])                                                                       # 같은 파일을 ./STATE로 다시 기록
         self.assertEqual(g("./STATE 를 본다"), ["./STATE"])                                                # 기록된 ./STATE: ①로 일치(표시는 최근 표기)
         self.assertEqual(g("STATE 를 본다"), [])
+
+
+class Release2390Test(Base):
+    """2.39.0 (U44): the save result carries what the save changed and the counts (decisions·waiting keys gone, short keys
+    first); the SessionStart injection gets a size line at 90% of its limit or more."""
+    FRONT = ["ok", "work", "saved", "seq", "verified", "open_decisions", "waiting_count", "waiting_dropped_n", "off",
+             "notice", "warning", "warning_core", "warning_install", "warning_worktree"]
+    BACK = ["closed_topics", "waiting_dropped", "waiting_added", "decisions_changed", "constraints", "next_action",
+            "artifacts_missing", "unreflected", "self_quoted", "ignored_duplicates", "closed_groups", "hooks"]
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.d = self.root / ".worklog"
+        self.ok(new_work(self.root, "t"))
+        self.wl = load_wl()
+        self.n = 0
+
+    def save(self, payload, session="s1", extra=()):
+        self.n += 1
+        return self.ok(run(self.root, "save", dict({"type": "REQUEST", "summary": f"s{self.n}", "quote": "q"}, **payload),
+                           session=session, extra=extra))
+
+    def state(self):
+        return json.loads((self.d / "works/t/state.json").read_text())
+
+    def home(self, **config):
+        h = Path(tempfile.mkdtemp())
+        (h / "config.json").write_text(json.dumps(dict({"update": "off"}, **config)))
+        return {"WL_HOME": str(h)}
+
+    def assert_order(self, out):
+        self.assertEqual(list(out), [k for k in self.FRONT + self.BACK if k in out])
+
+    # --- save 결과 ---
+    def test_save_decisions_changed_and_counts(self):                                              # (a)
+        out = self.save({"decisions": [{"text": "a"}, {"text": "b", "source": "model"}]})
+        self.assertEqual(out["decisions_changed"], ["D1: a [U]", "D2: b [M]"])
+        self.assertEqual((out["open_decisions"], out["waiting_count"]), (2, 0))
+        out = self.save({"type": "RESULT", "summary": "결과만"})
+        self.assertNotIn("decisions_changed", out)                                                   # 결정 없음: 키 없음
+        self.assertEqual(out["open_decisions"], 2)
+        out = self.save({"type": "D_AGENT", "summary": "m", "decisions": [{"text": "c"}]})
+        self.assertEqual(out["decisions_changed"], ["D3: c [M]"])
+        self.assertEqual(out["open_decisions"], 3)
+        self.assert_order(out)
+
+    def test_save_replace_open_and_closed(self):                                                   # (b)
+        self.save({"decisions": [{"text": t} for t in ("a", "b", "c")]})
+        out = self.save({"decisions": [{"text": "a2", "replaces": "D1"}]})                        # 열린 결정 대체: 수 그대로
+        self.assertEqual(out["decisions_changed"], ["D4: a2 (대체: D1) [U]"])
+        self.assertEqual(out["open_decisions"], 3)
+        self.ok(run(self.root, "close", {"ids": "D2", "label": "v1", "note": "n"}))
+        out = self.save({"type": "CHECKPOINT", "summary": "닫은 뒤"})
+        self.assertEqual(out["open_decisions"], 2)                                                   # 닫힌 D2는 세지 않는다
+        out = self.save({"decisions": [{"text": "b2", "replaces": "D2"}]})                        # 닫힌 결정 대체: 수가 는다
+        self.assertEqual(out["decisions_changed"], ["D5: b2 (대체: D2) [U]"])
+        self.assertEqual(out["open_decisions"], 3)
+
+    def test_save_duplicates_not_in_decisions_changed(self):                                       # (c)
+        self.save({"decisions": [{"text": "a"}]})
+        out = self.save({"decisions": [{"text": "a"}, {"text": "new"}]})
+        self.assertEqual(out["decisions_changed"], ["D2: new [U]"])
+        self.assertEqual(out["ignored_duplicates"], ["a"])
+        out = self.save({"decisions": [{"text": "a"}]})
+        self.assertNotIn("decisions_changed", out)
+        self.assertEqual(out["ignored_duplicates"], ["a"])
+        self.assertEqual(out["open_decisions"], 2)
+
+    def test_save_waiting_changes(self):                                                           # (d)
+        A, A2, B = "확인 필요: A", "확인 필요: A(고침)", "B 대기"
+        out = self.save({"waiting": [A, A, B]})
+        self.assertEqual((out["waiting_added"], out["waiting_count"]), ([A, A, B], 3))
+        self.assertFalse({"waiting_dropped", "waiting_dropped_n"} & set(out))
+        for payload in ({}, {"waiting": [A, A, B]}):                                                 # 입력 생략·같은 목록: 증감 없음
+            out = self.save(payload)
+            self.assertFalse({"waiting_added", "waiting_dropped", "waiting_dropped_n"} & set(out), out)
+            self.assertEqual(out["waiting_count"], 3)
+        out = self.save({"waiting": [A, B]})                                                         # 반복 항목: A 한 건 빠짐
+        self.assertEqual((out["waiting_dropped"], out["waiting_dropped_n"], out["waiting_count"]), ([A], 1, 2))
+        self.assertNotIn("waiting_added", out)
+        self.assert_order(out)
+        out = self.save({"waiting": [B, A]})                                                         # 재정렬: 증감 없음
+        self.assertFalse({"waiting_added", "waiting_dropped", "waiting_dropped_n"} & set(out), out)
+        out = self.save({"waiting": [B, A2]})                                                        # 문구 수정: 옛 빠짐 + 새 더함
+        self.assertEqual((out["waiting_dropped"], out["waiting_added"], out["waiting_dropped_n"]), ([A], [A2], 1))
+        out = self.save({"waiting": []})                                                             # 빈 목록: 옛 순서로 모두 빠짐
+        self.assertEqual((out["waiting_dropped"], out["waiting_dropped_n"], out["waiting_count"]), ([B, A2], 2, 0))
+        self.assertNotIn("waiting_added", out)
+        self.assertEqual(self.wl.multiset_diff(["x", "y", "x", "z"], ["z", "x", "w"]), (["y", "x"], ["w"]))
+
+    def test_save_ts_past_waiting_unchanged(self):                                                 # (e)
+        self.save({"waiting": ["지금 대기"]})
+        out = self.save({"type": "CHECKPOINT", "summary": "옛 사건", "waiting": ["옛 대기"]}, extra=["--ts", "2020-01-01T00:00:00Z"])
+        self.assertFalse({"waiting_added", "waiting_dropped", "waiting_dropped_n"} & set(out), out)   # 지금의 대기는 그대로
+        self.assertEqual(out["waiting_count"], 1)
+        self.assertEqual(self.state()["waiting"], ["지금 대기"])
+
+    def test_save_old_keys_gone(self):                                                             # (f)
+        out = self.save({"decisions": [{"text": "a"}], "constraints": ["게시 금지"], "waiting": ["w"], "next_action": "n"})
+        self.assertNotIn("decisions", out)
+        self.assertNotIn("waiting", out)
+        self.assertEqual((out["constraints"], out["next_action"]), (["C1: 게시 금지 [U]"], "n"))   # 제약·다음 행동은 그대로
+
+    def test_save_key_order_with_warnings(self):                                                   # (g)
+        (self.d / "install.json").write_text(json.dumps({"codex": {"version": "2.1.0", "rules_src_sha": "0" * 64, "installed_at": "x"}}))
+        self.save({"decisions": [{"text": "a"}, {"text": "b"}], "waiting": ["w1", "w2"]})
+        self.ok(run(self.root, "close", {"ids": "D1", "label": "v1", "note": "첫 묶음"}))
+        (self.root / "a.bin").write_bytes(b"\x00")
+        self.save({"type": "RESULT", "summary": "art", "artifacts": [{"path": "a.bin"}]})
+        (self.root / "a.bin").unlink()
+        (self.root / ".git").write_text("gitdir: /elsewhere\n")                                    # worktree 경고
+        out = self.save({"decisions": [{"text": "c"}], "waiting": ["w2", "w3"]})
+        for k in ("notice", "warning_install", "warning_worktree", "closed_topics", "waiting_dropped", "waiting_added", "decisions_changed",
+                  "artifacts_missing", "closed_groups", "waiting_dropped_n"):
+            self.assertIn(k, out)
+        self.assert_order(out)
+        self.assertEqual(list(out)[:7], self.FRONT[:7])
+        self.assertEqual(list(out)[-1], "hooks")
+        use(self.root, session="s2")                                                                 # Hook 기록이 없는 세션: warning
+        out = self.save({"type": "CHECKPOINT", "summary": "s2"}, session="s2")
+        self.assertIn("warning", out)
+        self.assert_order(out)
+        events = (self.d / "works/t/events.jsonl").read_text().splitlines()
+        last = json.loads(events[-1])
+        last["core"] = "2.99.0"                                                                      # 새 부 번호 코어가 쓴 사건: warning_core
+        (self.d / "works/t/events.jsonl").write_text("\n".join(events[:-1] + [json.dumps(last, ensure_ascii=False, separators=(",", ":"))]) + "\n")
+        out = self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "s3"}, session="s2"))
+        self.assertIn("warning_core", out)
+        self.assert_order(out)
+        self.assertLess(list(out).index("warning_core"), list(out).index("constraints"))
+        self.ok(run(self.root, "off", extra=["--quote", "꺼"]))
+        out = self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "꺼진 뒤"}, session="s2"))
+        self.assertTrue(out["off"])
+        self.assert_order(out)
+        self.assertLess(list(out).index("off"), list(out).index("warning_core"))
+
+    # --- 주입 크기 안내 ---
+    def ctx(self, tool="claude", env=None, root=None):
+        self.n += 1
+        session = f"h{self.n}"
+        if root is None:
+            use(self.root, session=session, tool=tool)
+        r, out = hook(root or self.root, "hook", session=session, tool=tool, env=env)
+        self.assertEqual(r, 0, out)
+        out = json.loads(out)
+        return out["injectSteps"][0]["systemMessage"]["systemMessage"] if tool == "agy" else out["hookSpecificOutput"]["additionalContext"]
+
+    def base(self, tool="claude"):
+        return self.ctx(tool, self.home(inject_limit="off"))
+
+    def lim(self, tool="claude", **unit):
+        return self.home(inject_limit={tool: dict({"chars": None, "bytes": None}, **unit)})
+
+    def pad(self, n, ch="x", decisions=5):
+        self.save({"decisions": [{"text": f"결정 {i} " + "가" * 20} for i in range(decisions)], "waiting": [ch * n]})
+
+    NEAR = "상한에 가깝다: 사용자에게 결정 닫기·대기 정리를 제안한다"
+
+    def size_line(self, text):
+        lines = [x for x in text.split("\n") if self.NEAR in x]
+        self.assertEqual(len(lines), 1, text)
+        return lines[0]
+
+    def assert_numbers(self, text, line, lim):                                                     # (p) 적힌 숫자 = 최종 글의 크기
+        got = dict((u, (int(a.replace(",", "")), int(b.replace(",", "")))) for a, b, u in re.findall(r"([\d,]+)/([\d,]+)(자|B)", line))
+        want = {"자": len(text), "B": len(text.encode())}
+        self.assertTrue(got, line)
+        self.assertEqual(set(got), set(lim), line)                                                   # 적힌 단위 = 기대한 단위
+        for u, (a, b) in got.items():
+            self.assertEqual((a, b), (want[u], lim[u]), line)
+
+    def test_inject_threshold_below_exact_above(self):                                             # (i) (p)
+        n = 1000
+        self.pad(n)
+        for _ in range(12):
+            full = self.base()
+            if len(full) % 9 == 0:
+                break
+            n += 9 - len(full) % 9
+            self.save({"type": "CHECKPOINT", "summary": f"pad{self.n}", "waiting": ["x" * n]})
+        self.assertEqual(len(full) % 9, 0)
+        exact = len(full) * 10 // 9
+        below = self.ctx(env=self.lim(chars=exact + 1))                                              # 문턱 바로 아래: 안내 없음, 같은 글
+        self.assertEqual(below, full)
+        self.assertNotIn(self.NEAR, below)
+        at = self.ctx(env=self.lim(chars=exact))                                                     # 정확히 90%: 안내
+        line = self.size_line(at)
+        self.assertTrue(line.startswith("[Worklog 크기] 주입 "), line)
+        self.assertEqual(line, f"[Worklog 크기] 주입 {len(at):,}/{exact:,}자. {self.NEAR}")
+        self.assertEqual(at.split("\n")[2], line)                                                   # 머리 두 줄 다음 자리
+        self.assertEqual(at.replace(line + "\n", "", 1), full)                                      # 안내 줄만 더해졌다
+        self.assert_numbers(at, line, {"자": exact})
+        above = self.ctx(env=self.lim(chars=len(full) + 100))                                        # 위(95% 안팎): 안내
+        self.assert_numbers(above, self.size_line(above), {"자": len(full) + 100})
+        self.assertNotIn("[Worklog 생략]", above)
+
+    def test_inject_below_threshold_same_as_2380_core(self):                                       # (i) 2.38.0 코어(master 07c1b45)와 글자 비교
+        old = old_core("07c1b45")
+        if not old:
+            self.skipTest("git show 07c1b45:core/wl.py 불가(2.38.0 코어 커밋이 없는 클론)")
+        self.pad(1000)
+        full = self.base()
+        lim = len(full) * 10 // 9 + 1                                                                # 문턱 바로 아래
+        below = self.ctx(env=self.lim(chars=lim))
+        self.assertEqual(below, full)
+        self.n += 1
+        session = f"h{self.n}"
+        use(self.root, session=session, tool="claude")
+        p = subprocess.run([sys.executable, "-B", str(old), "hook", "--tool", "claude"], input=json.dumps({"cwd": str(self.root), "session_id": session}),
+                           capture_output=True, text=True, env=dict(clean_env(), **self.lim(chars=lim)), cwd=tempfile.gettempdir())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"], below)
+
+    def test_inject_folded_codex_bytes_full_line(self):                                            # 보충: Codex 바이트 단위 접힌 생략 줄 전체
+        self.folded_state(wait="x" * 3000)                                                           # 접은 뒤에도 90% 이상이 되게
+        full = self.base("codex")
+        lim = len(full.encode()) - 100
+        text = self.ctx("codex", self.lim("codex", bytes=lim))
+        lines = [x for x in text.split("\n") if x.startswith("[Worklog 생략]")]
+        self.assertEqual(len(lines), 1, text)
+        size = len(text.encode())
+        self.assertEqual(lines[0], f"[Worklog 생략] 주입 상한(codex {lim:,}B)을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인"
+                                   f" (접은 뒤 {size:,}/{lim:,}B. {self.NEAR})")
+        self.assertLessEqual(size, lim)
+        self.assert_numbers(text, lines[0], {"B": lim})
+        self.assertEqual(text.split("\n")[2], self.wl.CODEX_SHOW_LINE)
+
+    def test_save_result_keeps_unknown_report_keys(self):                                          # 보충: 경고 함수에 새 키가 생겨도 빠지지 않는다
+        tmp = Path(tempfile.mkdtemp())
+        st = self.wl.empty_state()
+        ev = {"id": "E0001", "seq": 1, "changes": {}}
+        args = (tmp, "codex", "s", "t", ev, [], st, st, [], [], [], [])
+        base = {"hooks": {"stop": True}, "warning": "w", "warning_worktree": "x"}
+        with mock.patch.object(self.wl, "hooks_report", return_value=base), mock.patch.object(self.wl, "core_report", return_value={}):
+            plain = self.wl.save_result(*args)
+        with mock.patch.object(self.wl, "hooks_report", return_value=dict(base, zeta=1, alpha=2)), \
+                mock.patch.object(self.wl, "core_report", return_value={"core_new": 3}):
+            out = self.wl.save_result(*args)
+        self.assertEqual(list(out)[-4:], ["core_new", "zeta", "alpha", "hooks"])                     # hooks 바로 앞, 원래 순서
+        self.assertEqual((out["core_new"], out["zeta"], out["alpha"]), (3, 1, 2))
+        self.assertEqual({k: v for k, v in out.items() if k not in ("core_new", "zeta", "alpha")}, plain)  # 나머지 키·값 그대로
+        self.assertEqual([k for k in out if k in plain], list(plain))                               # 나머지 순서 그대로
+
+    def folded_state(self, wait="w"):
+        self.save({"decisions": [{"text": f"결정 {i} " + "가" * 30} for i in range(26)], "waiting": [wait]})  # 26 > KEEP_OPEN 20
+
+    def test_inject_folded_one_line_and_unfolded_line(self):                                       # (j) (p)
+        self.folded_state()
+        full = self.base()
+        lim = len(full) - 100
+        text = self.ctx(env=self.lim(chars=lim))
+        lines = [x for x in text.split("\n") if x.startswith("[Worklog 생략]")]
+        self.assertEqual(len(lines), 1)
+        head = f"[Worklog 생략] 주입 상한(claude {lim:,}자)을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인"
+        self.assertEqual(lines[0], f"{head} (접은 뒤 {len(text):,}/{lim:,}자. {self.NEAR})")      # 기존 줄에 붙인 한 줄
+        self.assertNotIn("[Worklog 크기]", text)
+        self.assert_numbers(text, lines[0], {"자": lim})
+        unfolded = self.ctx(env=self.lim(chars=len(full) + 200))
+        self.assertNotIn("[Worklog 생략]", unfolded)
+        self.assertTrue(self.size_line(unfolded).startswith("[Worklog 크기] 주입 "))
+
+    def test_inject_note_never_folds_more(self):                                                   # (k) 2.39.0: 안내 때문에 더 접지 않는다
+        self.save({"decisions": [{"text": str(i)} for i in range(21)]})                             # 짧은 결정 21개(> KEEP_OPEN 20)
+        n = 9000
+        for _ in range(12):
+            self.save({"type": "CHECKPOINT", "summary": f"pad{self.n}", "waiting": ["x" * n]})
+            full = self.base()
+            if len(full) == 9999:
+                break
+            n += 9999 - len(full)
+        self.assertEqual(len(full), 9999)                                                            # 2.38.0이 9,999자로 전하던 주입
+        text = self.ctx(env=self.home())                                                             # 기본 상한 10,000자 = 본문 + 1
+        self.assertEqual(text, full)                                                                 # 접지 않고(D1 포함) 안내도 넣지 않는다
+        self.assertIn("- D1: 0 [U]", text)
+        self.assertNotIn("[Worklog 생략]", text)
+        self.assertLessEqual(len(text), 10000)
+        text = self.ctx(env=self.lim(chars=len(full) + 200))                                         # 여유가 있으면 접지 않은 채 안내만
+        self.assertIn("- D1: 0 [U]", text)
+        self.assertNotIn("[Worklog 생략]", text)
+        self.assertEqual(self.strip_note(text), full)
+        self.assertTrue(self.size_line(text).startswith("[Worklog 크기] 주입 "))
+
+    def test_inject_steps_exhausted_over_note_only(self):                                          # (l)
+        self.folded_state()
+        text = self.ctx(env=self.lim(chars=500))
+        self.assertIn("생략 후에도 상한 초과(", text)
+        self.assertNotIn(self.NEAR, text)
+        self.assertNotIn("[Worklog 크기]", text)
+        self.assertEqual(sum(1 for x in text.split("\n") if x.startswith("[Worklog 생략]")), 1)       # 초과 안내 하나만
+
+    def test_inject_last_step_note_without_numbers_or_none(self):                                  # (k) 마지막 단계: 접을 것 없음
+        self.pad(1500)
+        full = self.base()
+        numbered = len(f"[Worklog 크기] 주입 {len(full):,}/{len(full):,}자. {self.NEAR}\n")
+        bare = len(f"[Worklog 크기] {self.NEAR}\n")
+        text = self.ctx(env=self.lim(chars=len(full) + bare))                                       # 숫자 있는 안내는 넘고, 숫자 없는 안내는 든다
+        self.assertLess(bare, numbered)
+        self.assertEqual(self.size_line(text), f"[Worklog 크기] {self.NEAR}")
+        self.assertEqual(len(text), len(full) + bare)
+        text = self.ctx(env=self.lim(chars=len(full) + bare - 1))                                   # 어느 안내도 넘는다: 본문은 상한 안이니 안내 없음
+        self.assertEqual(text, full)
+
+    def test_inject_units_and_limit_off(self):                                                     # (m) (p)
+        self.pad(600, ch="가")
+        full = self.base()
+        b = len(full.encode())
+        for env in (self.home(inject_limit="off"), self.home(inject_limit={"claude": "off"}), self.lim(chars=None)):
+            self.assertEqual(self.ctx(env=env), full)                                                # 상한 끔: 안내 없음
+        text = self.ctx(env=self.lim(bytes=b + 300))                                                 # 바이트만
+        line = self.size_line(text)
+        self.assertRegex(line, r"^\[Worklog 크기\] 주입 [\d,]+/[\d,]+B\. ")
+        self.assert_numbers(text, line, {"B": b + 300})
+        text = self.ctx(env=self.lim(chars=len(full) * 3, bytes=b + 300))                            # 한글: 바이트만 먼저 닿는다
+        line = self.size_line(text)
+        self.assertNotIn("자", line.split(".")[0])
+        self.assert_numbers(text, line, {"B": b + 300})
+        text = self.ctx(env=self.lim(chars=len(full) + 150, bytes=b + 300))                          # 둘 다
+        line = self.size_line(text)
+        self.assertRegex(line, r"^\[Worklog 크기\] 주입 [\d,]+/[\d,]+자 · [\d,]+/[\d,]+B\. ")
+        self.assert_numbers(text, line, {"자": len(full) + 150, "B": b + 300})
+        self.assertEqual(self.wl.near_units("x" * 90, {"chars": 100, "bytes": None}), ["chars"])     # 90% 포함
+        self.assertEqual(self.wl.near_units("x" * 89, {"chars": 100, "bytes": None}), [])
+        self.assertEqual(self.wl.near_units("가" * 30, {"chars": 100, "bytes": 100}), ["bytes"])
+        self.assertEqual(self.wl.near_units("x", None), [])
+
+    def test_inject_four_tools(self):                                                              # (n)
+        self.pad(1500)
+        for tool in ("claude", "codex", "agy", "pi"):
+            full = self.base(tool)
+            text = self.ctx(tool, self.lim(tool, chars=len(full) + 150))
+            line = self.size_line(text)
+            lines = text.split("\n")
+            if tool == "codex":
+                self.assertEqual(lines[2], self.wl.CODEX_SHOW_LINE)                                  # Codex 전용 줄은 머리 끝 그대로
+                self.assertEqual(lines[3], line)
+            else:
+                self.assertEqual(lines[2], line)
+            self.assertEqual("\n".join(lines[:lines.index(line)] + lines[lines.index(line) + 1:]), full)  # 안내 줄만 더해졌다
+            self.assert_numbers(text, line, {"자": len(full) + 150})
+
+    def test_inject_no_note_off_not_connected_unavailable(self):                                   # (o) 보충 C: 문턱 이상이고 안내가 들어갈 여유가 있는 상한
+        def check(text, root):
+            lim = len(text) * 10 // 9                                                                # 정확히 90% 안팎, 여유 = 글의 1/9
+            self.assertGreaterEqual(lim - len(text), 80)                                             # 숫자 있는 안내가 들어갈 자리가 있다
+            self.assertEqual(self.ctx(env=self.lim(chars=lim), root=root), text)
+        long = Path(tempfile.mkdtemp()).resolve()
+        for i in range(7):
+            long = long / (chr(97 + i) * 100)                                                        # 긴 경로: 머리·본문의 root가 길어진다
+        long.mkdir(parents=True)
+        self.ok(run(self.root, "off", extra=["--quote", "꺼", "--reason", "점검 " * 300]))
+        off = self.ctx(env=self.home(inject_limit="off"), root=self.root)
+        self.assertIn("| OFF |", off)
+        check(off, self.root)
+        nc = self.ctx(env=self.home(inject_limit="off"), root=long)
+        self.assertIn("NOT_CONNECTED", nc)
+        check(nc, long)
+        v1 = long / "v1"
+        (v1 / ".worklog").mkdir(parents=True)
+        (v1 / ".worklog/events.jsonl").write_text("")
+        un = self.ctx(env=self.home(inject_limit="off"), root=v1)
+        self.assertIn("| UNAVAILABLE |", un)
+        check(un, v1)
+
+    def unseen_case(self):
+        """A ledger with 4 events the session has not seen; returns (session, seen(root), restore(), n_events, probe, twin):
+        probe = the injection with the limit off (its read mark undone by restore), twin = a copy for the 2.38.0 core."""
+        self.save({"decisions": [{"text": "a"}], "waiting": ["x" * 3000]})
+        session = "seen1"
+        use(self.root, session=session, tool="claude")
+        seen = lambda root: json.loads(session_file(root, f"claude_{session}").read_text())["last_seen"]["t"]
+        for i in range(4):
+            self.save({"type": "CHECKPOINT", "summary": f"못 본 사건 {i} " + "나" * 70})
+        twin = Path(tempfile.mkdtemp()).resolve() / "twin"
+        shutil.copytree(self.root, twin)                                                             # 같은 원장·세션 파일(2.38.0 코어용)
+        pristine = twin.parent / "sessions"
+        shutil.copytree(self.root / ".worklog/sessions", pristine)                                    # 주입 전 세션 파일(되돌리기용)
+
+        def restore():
+            shutil.rmtree(self.root / ".worklog/sessions")
+            shutil.copytree(pristine, self.root / ".worklog/sessions")
+        n_events = len((self.d / "works/t/events.jsonl").read_text().splitlines())
+        r, out = hook(self.root, "hook", session=session, tool="claude", env=self.home(inject_limit="off"))
+        probe = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        restore()
+        return session, seen, restore, n_events, probe, twin
+
+    def test_inject_unseen_read_mark_as_2380(self):                                                # 보충 ④: 안내가 붙어도 읽음 처리·단계는 그대로
+        session, seen, restore, n_events, probe, twin = self.unseen_case()
+        before = seen(self.root)
+        self.assertLess(before, n_events)                                                            # 주입 전: 못 본 사건이 있다
+        lim = len(probe) + 200
+        r, out = hook(self.root, "hook", session=session, tool="claude", env=self.lim(chars=lim))
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("## 이 세션이 아직 못 본 사건", text)                                         # 접지 않았다(못 본 사건 절이 남음)
+        self.assertNotIn("[Worklog 생략]", text)
+        self.size_line(text)                                                                         # 안내는 붙었다
+        self.assertEqual(self.strip_note(text), probe)
+        self.assertEqual(seen(self.root), n_events)                                                  # 0단계: 주입 뒤 사건 수까지 읽음
+        restore()
+        tight = len(probe) - 300                                                                     # 본문이 넘어 4단계까지: 못 본 사건은 읽지 않음
+        r, out = hook(self.root, "hook", session=session, tool="claude", env=self.lim(chars=tight))
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("## 이 세션이 아직 못 본 사건", text)
+        self.assertEqual(seen(self.root), before)
+
+    def test_inject_unseen_read_mark_same_as_2380_core(self):                                      # 보충 ④: 2.38.0 코어(07c1b45)와 직접 대조
+        old = old_core("07c1b45")
+        if not old:
+            self.skipTest("git show 07c1b45:core/wl.py 불가(2.38.0 코어 커밋이 없는 클론)")
+        session, seen, restore, n_events, probe, twin = self.unseen_case()
+        for lim in (len(probe) + 200, len(probe) - 300):                                              # 0단계(안내 붙음)·4단계
+            restore()
+            shutil.rmtree(twin / ".worklog/sessions")
+            shutil.copytree(self.root / ".worklog/sessions", twin / ".worklog/sessions")
+            r, out = hook(self.root, "hook", session=session, tool="claude", env=self.lim(chars=lim))
+            new = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+            p = subprocess.run([sys.executable, "-B", str(old), "hook", "--tool", "claude"], input=json.dumps({"cwd": str(twin), "session_id": session}),
+                               capture_output=True, text=True, env=dict(clean_env(), **self.lim(chars=lim)), cwd=tempfile.gettempdir())
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"].replace(str(twin), str(self.root)),
+                             self.strip_note(new), lim)
+            self.assertEqual(seen(twin), seen(self.root), lim)                                       # 같은 읽음 처리
+
+    def test_strip_note_keeps_body_lines(self):                                                    # 보충 N3: 본문의 같은 접두 줄은 지우지 않는다
+        (self.d / "project.md").write_text("[Worklog 크기] 사용자가 적은 줄\n" + "z" * 2000 + "\n")
+        self.pad(1500)
+        full = self.base()
+        self.assertIn("\n[Worklog 크기] 사용자가 적은 줄\n", full)
+        self.assertEqual(self.strip_note(full), full)                                                # 안내가 없으면 그대로
+        text = self.ctx(env=self.lim(chars=len(full) + 200))
+        self.assertEqual(text.count("[Worklog 크기] "), 2)                                           # 안내 줄 + 본문의 줄
+        self.assertEqual(self.strip_note(text), full)
+        self.assertIn("\n[Worklog 크기] 사용자가 적은 줄\n", self.strip_note(text))
+
+    def hand_edit_waiting(self, value):
+        self.save({"waiting": ["w"]})
+        path = self.d / "works/t/events.jsonl"
+        lines = path.read_text().splitlines()
+        last = json.loads(lines[-1])
+        last["changes"]["waiting"] = value
+        path.write_text("\n".join(lines[:-1] + [json.dumps(last, separators=(",", ":"))]) + "\n")  # ensure_ascii: \ud800 그대로 여섯 글자
+        return path, len(lines)
+
+    def test_save_result_unpaired_surrogate_utf8(self):                                            # 보충 N1
+        for value in ([{"label": "\ud800"}], [{"label": "\udc80"}]):
+            self.setUp()
+            path, n = self.hand_edit_waiting(value)
+            self.assertIn("\\ud", path.read_text().splitlines()[-1])
+            env = dict(clean_env(), WL_TOOL="codex", WL_SESSION_ID="s1")
+            p = subprocess.run([sys.executable, "-B", str(WL), "save", "--root", str(self.root)], capture_output=True, env=env,
+                               input=json.dumps({"type": "RESULT", "summary": "repair", "waiting": ["ok"]}).encode())
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout.decode("utf-8", errors="strict"))                              # 엄격한 UTF-8
+            self.assertEqual((out["ok"], out["waiting_added"]), (True, ["ok"]))
+            self.assertEqual(out["waiting_dropped"], value)
+            self.assertEqual(len(path.read_text().splitlines()), n + 1)
+        self.setUp()
+        path, n = self.hand_edit_waiting([{"label": "한글😀"}])                                        # 대조군: 정상 글자는 이스케이프 없이
+        env = dict(clean_env(), WL_TOOL="codex", WL_SESSION_ID="s1")
+        p = subprocess.run([sys.executable, "-B", str(WL), "save", "--root", str(self.root)], capture_output=True, env=env,
+                           input=json.dumps({"type": "RESULT", "summary": "repair", "waiting": ["ok"]}).encode())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        raw = p.stdout.decode("utf-8", errors="strict")
+        self.assertIn('"label": "한글😀"', raw)
+        self.assertNotIn("\\u", raw)
+        self.assertEqual(json.loads(raw)["waiting_added"], ["ok"])
+
+    # --- 안내를 뺀 글 = 접기 규칙만 적용한 글 ((가)(나)) ---
+    NOTE_TAIL = re.compile(r" \((?:접은 뒤 [^()]*\. )?상한에 가깝다: 사용자에게 결정 닫기·대기 정리를 제안한다\)$")
+
+    def strip_note(self, text):
+        """The text without the size line: only where it is written — the one line right after the head lines (before the
+        body, which starts with a "## " line or the path alias line) or the tail of the [Worklog 생략] line there."""
+        lines = text.split("\n")
+        for i, x in enumerate(lines):
+            if i >= 2 and (x.startswith("## ") or x.startswith("경로 별칭(")):
+                break                                                                                # 본문: 그 안의 같은 접두는 건드리지 않는다
+            if i >= 2 and x.startswith("[Worklog 크기] "):
+                return "\n".join(lines[:i] + lines[i + 1:])
+            if i >= 2 and x.startswith("[Worklog 생략]"):
+                lines[i] = self.NOTE_TAIL.sub("", x)
+                return "\n".join(lines)
+        return text
+
+    def fold_only_core(self):
+        """This core with NEAR_RATIO never reached: the folding rules alone (a copy in its own core/ folder, as old_core)."""
+        src = WL.read_text(encoding="utf-8")
+        self.assertEqual(src.count("NEAR_RATIO = (9, 10)"), 1)
+        dest = Path(tempfile.mkdtemp()) / "core"
+        dest.mkdir()
+        (dest / "wl.py").write_text(src.replace("NEAR_RATIO = (9, 10)", "NEAR_RATIO = (2, 1)"), encoding="utf-8")
+        return dest / "wl.py"
+
+    def sweep(self, ref, unit, tool="claude"):
+        session = f"sw{self.n}"
+        self.n += 1
+        use(self.root, session=session, tool=tool)
+        def get(core, lim):
+            env = dict(clean_env(), **self.lim(tool, **{unit: lim}))
+            p = subprocess.run([sys.executable, "-B", str(core), "hook", "--tool", tool], input=json.dumps({"cwd": str(self.root), "session_id": session}),
+                               capture_output=True, text=True, env=env, cwd=tempfile.gettempdir())
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        full = get(WL, 10 ** 7)
+        size = (lambda t: len(t)) if unit == "chars" else (lambda t: len(t.encode()))
+        notes = 0
+        for lim in range(size(full) - 5, size(full) + (81 if unit == "chars" else 201)):              # 바이트: 안내 줄(한글)이 80B보다 길다
+            new, old = get(WL, lim), get(ref, lim)
+            self.assertEqual(self.strip_note(new), old, lim)                                         # (가) 안내를 빼면 같은 글
+            if size(old) <= lim:
+                self.assertLessEqual(size(new), lim, lim)                                            # (나) 들던 주입은 그대로 든다
+            notes += new != old
+        self.assertGreater(notes, 0, (unit, size(full)))                                             # 훑는 동안 안내가 실제로 붙었다
+
+    def sweep_ledgers(self, ref):
+        self.pad(3000)                                                                               # 접히지 않는 원장
+        self.sweep(ref, "chars")
+        self.folded_state(wait="y" * 3000)                                                          # 접히는 원장(결정 31개)
+        self.sweep(ref, "chars")
+        self.save({"type": "CHECKPOINT", "summary": "한글", "waiting": ["가" * 1500]})               # 바이트 단위
+        self.sweep(ref, "bytes")
+
+    def test_inject_sweep_note_removed_equals_fold_rules(self):                                    # 보충 A②
+        self.sweep_ledgers(self.fold_only_core())
+
+    def test_inject_sweep_note_removed_equals_2380_core(self):                                     # 보충 A③
+        old = old_core("07c1b45")
+        if not old:
+            self.skipTest("git show 07c1b45:core/wl.py 불가(2.38.0 코어 커밋이 없는 클론)")
+        self.sweep_ledgers(old)
+
+    def test_save_result_survives_null_waiting(self):                                              # 보충 B
+        self.save({"waiting": ["w"]})
+        path = self.d / "works/t/events.jsonl"
+        lines = path.read_text().splitlines()
+        last = json.loads(lines[-1])
+        last["changes"]["waiting"] = None                                                            # 손으로 고친 원장: null
+        path.write_text("\n".join(lines[:-1] + [json.dumps(last, ensure_ascii=False, separators=(",", ":"))]) + "\n")
+        r, raw = run(self.root, "save", {"type": "RESULT", "summary": "repair", "waiting": ["ok"]})
+        self.assertEqual(r, 0, raw)
+        out = json.loads(raw)
+        self.assertEqual((out["ok"], out["waiting_added"], out["waiting_count"]), (True, ["ok"], 1))
+        self.assertFalse({"waiting_dropped", "waiting_dropped_n"} & set(out))
+        self.assertEqual(len(path.read_text().splitlines()), len(lines) + 1)
+        self.assertEqual(self.state()["waiting"], ["ok"])
+        self.assertEqual(self.state()["seq"], len(lines) + 1)
+
+    def test_inject_no_note_on_duplicate_and_agy_repeat(self):                                     # 보충 3②
+        self.pad(1500)
+        full = self.base()
+        env = self.lim(chars=len(full) + 150)
+        use(self.root, session="dup", tool="claude")
+        r, first = hook(self.root, "hook", session="dup", tool="claude", env=env, source="startup")
+        self.assertIn(self.NEAR, json.loads(first)["hookSpecificOutput"]["additionalContext"])        # 첫 번째는 안내
+        r, second = hook(self.root, "hook", session="dup", tool="claude", env=env, source="startup")
+        self.assertEqual((r, second), (0, ""))                                                       # 중복 SessionStart: 아무것도 내지 않는다
+        full_agy = self.base("agy")
+        env = self.lim("agy", chars=len(full_agy) + 150)
+        use(self.root, session="ag", tool="agy")
+        r, first = hook(self.root, "hook", session="ag", tool="agy", env=env)
+        self.assertIn(self.NEAR, json.loads(first)["injectSteps"][0]["systemMessage"]["systemMessage"])
+        r, second = hook(self.root, "hook", session="ag", tool="agy", env=env)
+        self.assertEqual(r, 0)
+        self.assertNotIn(self.NEAR, second)
+        self.assertNotIn("injectSteps", second)                                                      # agy 반복 SessionStart: 빈 응답
+
+    def test_inject_folded_last_step_exceptions(self):                                             # 보충 3③
+        self.folded_state(wait="x" * 3000)
+        full = self.base()
+        lim0 = len(full) - 100
+        t0 = self.ctx(env=self.lim(chars=lim0))
+        line0 = next(x for x in t0.split("\n") if x.startswith("[Worklog 생략]"))
+        suffix0 = line0[line0.index(" (접은 뒤 "):]
+        base0 = len(t0) - len(suffix0)                                                               # 안내 없는 접힌 글의 길이(상한 숫자 자리수가 같은 범위)
+        omit = lambda lim: f"[Worklog 생략] 주입 상한(claude {lim:,}자)을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인"
+        bare = f" ({self.NEAR})"
+        lim = base0 + len(bare)                                                                      # 숫자 있는 안내는 넘고 숫자 없는 안내는 든다
+        self.assertEqual(len(f"{lim:,}"), len(f"{lim0:,}"))
+        text = self.ctx(env=self.lim(chars=lim))
+        self.assertEqual(next(x for x in text.split("\n") if x.startswith("[Worklog 생략]")), omit(lim) + bare)
+        self.assertEqual(len(text), lim)
+        text = self.ctx(env=self.lim(chars=lim - 1))                                                 # 숫자 없는 안내도 넘는다: 안내 없음
+        self.assertEqual(next(x for x in text.split("\n") if x.startswith("[Worklog 생략]")), omit(lim - 1))
+        self.assertNotIn(self.NEAR, text)
+        self.assertNotIn("상한 초과", text)
+        self.assertLessEqual(len(text), lim - 1)
+        text = self.ctx(env=self.lim(chars=base0 - 1))                                               # 본문 자체가 넘는다: 초과 안내 하나만
+        self.assertIn("생략 후에도 상한 초과(", text)
+        self.assertNotIn(self.NEAR, text)
+        self.assertEqual(sum(1 for x in text.split("\n") if x.startswith("[Worklog 생략]")), 1)
+
+    def test_multiset_diff_non_string_items(self):                                                 # 보충 4
+        md = self.wl.multiset_diff
+        self.assertEqual(md(["a", {"k": 1}, ["x"], "a"], ["a", {"k": 1}]), ([["x"], "a"], []))
+        self.assertEqual(md([{"k": 1, "j": 2}], [{"j": 2, "k": 1}]), ([], []))                      # 같은 객체는 짝지어진다
+        self.assertEqual(md(["{\"k\": 1}"], [{"k": 1}]), (["{\"k\": 1}"], [{"k": 1}]))              # 글자와 객체는 다르다
+        self.assertEqual(md(["A", "A", "B"], ["A", "B"]), (["A"], []))                               # 문자열만: 전과 같다
+        self.save({"waiting": ["w"]})
+        path = self.d / "works/t/events.jsonl"
+        lines = path.read_text().splitlines()
+        last = json.loads(lines[-1])
+        last["changes"]["waiting"] = ["w", {"손": "고침"}]                                            # 손으로 고친 원장
+        path.write_text("\n".join(lines[:-1] + [json.dumps(last, ensure_ascii=False, separators=(",", ":"))]) + "\n")
+        out = self.save({"waiting": ["w2"]})
+        self.assertEqual((out["waiting_dropped"], out["waiting_added"], out["waiting_dropped_n"]), (["w", {"손": "고침"}], ["w2"], 2))

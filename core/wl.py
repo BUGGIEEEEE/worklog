@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 FORMAT = "worklog/2"
-VERSION = "2.38.0"  # 코어·규칙 버전(CHANGELOG.md와 같아야 한다). FORMAT은 원장 구조 전용
+VERSION = "2.39.0"  # 코어·규칙 버전(CHANGELOG.md와 같아야 한다). FORMAT은 원장 구조 전용
 TYPES = ["REQUEST", "APPROVAL", "D_USER", "D_AGENT", "ASSUMPTION", "RESULT", "VERIFICATION",
          "BLOCKER", "CORRECTION", "CHECKPOINT", "HANDOFF", "CHANGE", "Q",
          "WRITER_ACQUIRED", "WRITER_RELEASED"]
@@ -114,6 +114,8 @@ SAVE_HELP = """save: 턴마다 한 번, stdin으로 JSON 하나를 넣는다.  �
 "직전 사건과 같은 세션·같은 summary" 거부는 되감기(rewind) 뒤 재저장일 수 있다: show로 확인하고 이미 저장됐으면 skip, 새 내용이면 summary를 바꾼다.
 결과의 artifacts_missing(또는 show의 "[Worklog 산출물 없음]"): 이 세션이 기록한 산출물이 실제 파일에 없다(되감기 코드 복원·이동·삭제). 같은 세션에는 한 번만 보인다.
 결과의 closed_topics: 결정을 더한 save에서 닫힌 묶음이 있을 때만 나온다. hint를 따른다.
+결과의 결정·대기는 이번 save가 바꾼 것만 나온다: decisions_changed(더한 결정), waiting_added·waiting_dropped(대기 증감), open_decisions·waiting_count(개수). 전체 상태는 show.
+결과의 waiting_dropped: 이번 save로 빠진 대기다. 의도한 것이 아니면 사용자에게 알리고 다음 save의 waiting에 다시 넣는다.
 명령: works(JSON 목록) · use <id> --quote · new-work "<제목>" --quote [--root <root>] [--force](id는 제목의 영문·숫자 슬러그, 한글만·숫자만이면 work·work-2) · show [--work <id>](현재 작업이 없으면 목록) · save · skip "이유"(원장에 쓰지 않음) · verify [--work <id> | --all] · archive/reopen <id>(COMPLETED/ACTIVE로) · close(stdin JSON {"ids": "D54-D65, D67", "label": "2.27.0", "note": "주요 주제 두세 개", "artifacts": [".review/*"]}, 대체된 결정은 자동 제외) · reopen --closed <label> · show --closed [<label> | --all] · find · reassign <잘못된 id> (<맞는 id> | --new "<제목>") --events E0003-E0005 --quote · rename <id> "<새 제목>" --quote · off --quote [--reason] · on"""
 QUOTE = re.compile(r"'(.+?)'|\"(.+?)\"|‘(.+?)’|“(.+?)”", re.DOTALL)
 MIN_QUOTE = 4
@@ -1229,8 +1231,13 @@ def is_map(d):
     return str(d["text"]).lstrip().startswith("Map:")
 
 
+def decision_text(d):
+    """'D5: text (대체: D2) [U]' — state.md's decision line without its list mark (2.39.0: also the save result's decisions_changed)."""
+    return f"{d['id']}: {d['text']}" + (f" (대체: {d['replaces']})" if d.get("replaces") else "") + tag(d)
+
+
 def decision_line(d):
-    return f"- {d['id']}: {d['text']}" + (f" (대체: {d['replaces']})" if d.get("replaces") else "") + tag(d)
+    return "- " + decision_text(d)
 
 
 def d_num(i):
@@ -1942,14 +1949,74 @@ def cmd_save(args):
         write_atomic(wpath, json.dumps({"tool": tool, "session_id": sid, "seq": ev["seq"]}) + "\n")
         update_session(d, tool, sid, seen=(wid, ev["seq"]), saved_turn=(sess or {}).get("turn", 0))
         missing = missing_once(d, (tool, sid), wid, events + [ev], rebuilt)
-    print(json.dumps({"ok": True, "work": wid, "saved": ev["id"], "seq": ev["seq"], "verified": True, "unreflected": unreflected,
-                      "self_quoted": self_quoted, **({"artifacts_missing": missing} if missing else {}),
-                      "ignored_duplicates": [x if isinstance(x, str) else x["text"] for x in ignored],
-                      "decisions": rule_lines(open_decisions(rebuilt)), "constraints": rule_lines(rebuilt["constraints"]),
-                      **({"closed_groups": len(rebuilt["closed_groups"])} if rebuilt.get("closed_groups") else {}),
-                      **closed_topics(ev, rebuilt),
-                      "waiting": rebuilt["waiting"], "next_action": rebuilt["next_action"], **off_flag(d),
-                      **core_report(events), **hooks_report(d, tool, sid)}, ensure_ascii=False))
+    result = save_result(d, tool, sid, wid, ev, events, state, rebuilt, unreflected, self_quoted, missing, ignored)
+    text = json.dumps(result, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # 2.39.0: an unpaired surrogate (hand-edited ledger) would fail or print a non-UTF-8 byte: escape all
+        text = json.dumps(result)
+    print(text)
+
+
+def multiset_diff(old, new):
+    """2.39.0 (U44): (dropped, added) between two lists of strings, equal texts paired by count: [A, A, B] → [A, B] drops one A.
+    dropped in the old order, added in the new order; a reordering alone gives ([], []). An item that is not a string (a
+    hand-edited ledger: an object, a list) is paired by its JSON text and returned as it is, so it never raises."""
+    def key(x):
+        return (0, x) if isinstance(x, str) else (1, json.dumps(x, ensure_ascii=False, sort_keys=True, default=str))
+
+    def minus(a, b):
+        left = {}
+        for x in b:
+            left[key(x)] = left.get(key(x), 0) + 1
+        out = []
+        for x in a:
+            if left.get(key(x)):
+                left[key(x)] -= 1
+            else:
+                out.append(x)
+        return out
+    return minus(old, new), minus(new, old)
+
+
+SAVE_FRONT = ("notice", "warning", "warning_core", "warning_install", "warning_worktree")  # 2.39.0: the warnings, in the head
+
+
+def save_result(d, tool, sid, wid, ev, events, before, after, unreflected, self_quoted, missing, ignored):
+    """2.39.0 (U44): the save success result — for decisions and waiting only what this save changed and the counts (the
+    constraints, next action and warnings are still returned whole), short keys first (Codex cuts the middle of a long output
+    and keeps its head and tail). The base is the state read under the lock (before) and the state commit returned (after),
+    never the input: waiting_dropped·waiting_added (only when the input had waiting; multiset_diff) and decisions_changed (the
+    decisions of the state after that this event made, as decision_text). The 2.38.0 keys decisions·waiting (the whole lists)
+    are gone: show and show --json give the whole state. Other keys keep their values. Nothing here may raise: the event is
+    already committed."""
+    report = dict(core_report(events), **hooks_report(d, tool, sid))
+    waits = lambda s: s["waiting"] if isinstance(s.get("waiting"), list) else []  # a hand-edited ledger: not a list → none (never fail after the commit)
+    out = {"ok": True, "work": wid, "saved": ev["id"], "seq": ev["seq"], "verified": True,
+           "open_decisions": len(open_decisions(after)), "waiting_count": len(waits(after))}
+    dropped, added = multiset_diff(waits(before), waits(after)) if "waiting" in (ev.get("changes") or {}) else ([], [])
+    if dropped:
+        out["waiting_dropped_n"] = len(dropped)
+    out.update(off_flag(d))
+    out.update((k, report[k]) for k in SAVE_FRONT if k in report)
+    out.update(closed_topics(ev, after))
+    if dropped:
+        out["waiting_dropped"] = dropped
+    if added:
+        out["waiting_added"] = added
+    made = [x for x in after["decisions"] if x.get("event") == ev["id"]]
+    if made:
+        out["decisions_changed"] = [decision_text(x) for x in made]
+    out.update({"constraints": rule_lines(after["constraints"]), "next_action": after["next_action"]})
+    if missing:
+        out["artifacts_missing"] = missing
+    out.update({"unreflected": unreflected, "self_quoted": self_quoted,
+                "ignored_duplicates": [x if isinstance(x, str) else x["text"] for x in ignored]})
+    if after.get("closed_groups"):
+        out["closed_groups"] = len(after["closed_groups"])
+    out.update((k, v) for k, v in report.items() if k not in SAVE_FRONT and k != "hooks")  # a key those functions add later still shows
+    out["hooks"] = report["hooks"]
+    return out
 
 
 def cmd_skip(args):
@@ -3356,6 +3423,41 @@ def over_note(tool, lim, omitted, omit, head, text, words="inject", exact=False)
     return note(size)
 
 
+NEAR_RATIO = (9, 10)  # 2.39.0: the size line from 90% of the limit (included, 사용자 결정 2026-11-19, 가정값)
+NEAR_WORDS = "상한에 가깝다: 사용자에게 결정 닫기·대기 정리를 제안한다"
+
+
+def near_units(text, lim):
+    """2.39.0: the units of lim (chars, bytes) whose size of text is at NEAR_RATIO of the limit or more ([] for no limit)."""
+    if not lim:
+        return []
+    size, (a, b) = text_size(text), NEAR_RATIO
+    return [k for k in ("chars", "bytes") if lim[k] and size[k] * b >= lim[k] * a]
+
+
+def near_note(lim, units, omitted, omit, head, text, numbers=True):
+    """2.39.0: head + the size line + text. Folded (omitted): the [Worklog 생략] line gets " (접은 뒤 9,512/10,000자. …)" before its
+    newline; not folded: a "[Worklog 크기] 주입 9,112/10,000자. …" line in the same place. The numbers are the size of the whole
+    text returned, for the units given (both: " · "); written only once they settle (SIZE_TRIES passes, as show's over_note),
+    else (or numbers=False) the words alone."""
+    def whole(size):
+        nums = " · ".join(f"{size[k]:,}/{lim[k]:,}{'자' if k == 'chars' else 'B'}" for k in units) if size else ""
+        if omitted:
+            line = omit(omitted).rstrip("\n") + (f" (접은 뒤 {nums}. {NEAR_WORDS})" if nums else f" ({NEAR_WORDS})") + "\n"
+        else:
+            line = f"[Worklog 크기] 주입 {nums}. {NEAR_WORDS}\n" if nums else f"[Worklog 크기] {NEAR_WORDS}\n"
+        return head + line + text
+    if not numbers:
+        return whole(None)
+    size = {"chars": 0, "bytes": 0}
+    for _ in range(SIZE_TRIES):
+        out = whole(size)
+        if text_size(out) == size:
+            return out
+        size = text_size(out)
+    return whole(None)
+
+
 def injection(d, who):
     """SessionStart text → (status, build, mark_seen). build(level) → (body, omitted): level 0 is the whole text; the safety net
     (2.30.0, U28 B5) asks for 1 = the open decisions down to the most recent KEEP_OPEN, 2 = also the done·cancelled task lines
@@ -3580,6 +3682,14 @@ def cmd_hook(args):
     body = head + omit(omitted) + text
     if build and over_limit(body, lim):  # every step taken and still over: say so (protected parts and the KEEP_OPEN kept stay)
         body = head + over_note(args.tool, lim, omitted, omit, head, text) + text
+    elif build:  # 2.39.0: at 90% or more, a size line that fits — it never causes a further folding step
+        units = near_units(body, lim)
+        if units:
+            for numbers in (True, False):
+                near = near_note(lim, units, omitted, omit, head, text, numbers=numbers)
+                if not over_limit(near, lim):
+                    body = near
+                    break
     if mark_seen:
         mark_seen(level)
     print(hook_output(args.tool, body))
