@@ -77,8 +77,8 @@ ALIAS_MAX = 2     # 주입의 경로 별칭 수(②⑧, D142)
 NEW_WORK_PREFIX = re.compile(r"^\s*새\s*작업\s*[:：]\s*")
 WORKTREE_WARNING = ("git worktree 안입니다. 여기서 저장한 기록은 본 저장소와 갈라져 병합 때 .worklog/works/*/events.jsonl이 충돌합니다. "
                     "기록은 본 저장소 세션에서 하고, 여기서 저장했다면 병합 전에 충돌을 사람이 정리하세요.")
-HOOK_WARNING = ("Hook 미작동 의심: 이 세션 파일에 Hook 기록이 하나도 없습니다(SessionStart·UserPromptSubmit·Stop). Hook이 꺼져 있거나 "
-                "신뢰되지 않았거나 세션 ID가 다릅니다. Codex는 /hooks에서 신뢰, Claude Code는 .claude/settings.local.json을 확인하고 사용자에게 보고하세요.")
+HOOK_WARNING = ("Hook 미작동 의심: 세션 파일에 Hook 기록이 없습니다(꺼짐·미신뢰·세션 ID 불일치 가능). "
+                "Codex는 /hooks에서 신뢰, Claude Code는 .claude/settings.local.json을 확인하고 사용자에게 보고하세요.")
 STARTED = time.time()  # this process's start: a Stop hook that began before the previous Stop of its session finished is a duplicate (2.25.0)
 SESSIONSTART_DUP = 5  # seconds: the same SessionStart source again within this is a duplicate registration (2.25.0)
 NO_WORK_GUIDE = ("사용자에게 작업을 지정받을 때까지 저장하지 않는다. 지정이 없으면 한 번 묻고 skip으로 마친다. "
@@ -2005,26 +2005,27 @@ def multiset_diff(old, new):
     return minus(old, new), minus(new, old)
 
 
-SAVE_FRONT = ("notice", "warning", "warning_core", "warning_install", "warning_worktree")  # 2.39.0: the warnings, in the head
+SAVE_FRONT = ("notice", "warning", "warning_core", "warning_install", "warning_worktree")  # 2.39.0: after counts and off, before work, seq and verified
 
 
 def save_result(d, tool, sid, wid, ev, events, before, after, unreflected, self_quoted, missing, ignored):
     """2.39.0 (U44): the save success result — for decisions and waiting only what this save changed and the counts (the
-    constraints, next action and warnings are still returned whole), short keys first (Codex cuts the middle of a long output
-    and keeps its head and tail). The base is the state read under the lock (before) and the state commit returned (after),
+    constraints, next action and warnings are still returned whole), counts and warnings before work, seq and verified
+    (Codex cuts the middle of a long output and keeps its head and tail). The base is the state read under the lock (before) and the state commit returned (after),
     never the input: waiting_dropped·waiting_added (only when the input had waiting; multiset_diff) and decisions_changed (the
     decisions of the state after that this event made, as decision_text). The 2.38.0 keys decisions·waiting (the whole lists)
     are gone: show and show --json give the whole state. Other keys keep their values. Nothing here may raise: the event is
     already committed."""
     report = dict(core_report(events), **hooks_report(d, tool, sid))
     waits = lambda s: s["waiting"] if isinstance(s.get("waiting"), list) else []  # a hand-edited ledger: not a list → none (never fail after the commit)
-    out = {"ok": True, "work": wid, "saved": ev["id"], "seq": ev["seq"], "verified": True,
+    out = {"ok": True, "saved": ev["id"],
            "open_decisions": len(open_decisions(after)), "waiting_count": len(waits(after))}
     dropped, added = multiset_diff(waits(before), waits(after)) if "waiting" in (ev.get("changes") or {}) else ([], [])
     if dropped:
         out["waiting_dropped_n"] = len(dropped)
     out.update(off_flag(d))
     out.update((k, report[k]) for k in SAVE_FRONT if k in report)
+    out.update({"work": wid, "seq": ev["seq"], "verified": True})
     out.update(closed_topics(ev, after))
     if dropped:
         out["waiting_dropped"] = dropped

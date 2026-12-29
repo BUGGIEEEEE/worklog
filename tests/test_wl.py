@@ -3748,7 +3748,8 @@ class FinalPlanTest(unittest.TestCase):
         out = self.ok(run(self.root, "save", {"type": "REQUEST", "summary": "x", "quote": "q"}, tool="claude"))
         self.assertEqual(out["hooks"], {"session_start": False, "turn_start": False, "stop": False})
         self.assertIn("Hook 미작동 의심", out["warning"])
-        self.assertIn("하나도 없습니다", out["warning"])
+        self.assertEqual(out["warning"], "Hook 미작동 의심: 세션 파일에 Hook 기록이 없습니다(꺼짐·미신뢰·세션 ID 불일치 가능). "
+                         "Codex는 /hooks에서 신뢰, Claude Code는 .claude/settings.local.json을 확인하고 사용자에게 보고하세요.")
         self.assertIn("[Worklog Hook 경고]", use(self.root, "t", tool="claude")[1])
         hook(self.root, "hook")  # SessionStart만 돌았다(`!` 셸 입력·다른 세션 알림으로 시작한 턴): Hook은 동작 중 → 경고 없음 (2.16.0)
         out = self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "y0"}, tool="claude"))
@@ -6585,11 +6586,11 @@ class Release2380U41Test(Base):
 
 
 class Release2390Test(Base):
-    """2.39.0 (U44): the save result carries what the save changed and the counts (decisions·waiting keys gone, short keys
-    first); the SessionStart injection gets a size line at 90% of its limit or more."""
-    FRONT = ["ok", "work", "saved", "seq", "verified", "open_decisions", "waiting_count", "waiting_dropped_n", "off",
+    """2.39.0 (U44): the save result carries what the save changed and the counts (decisions·waiting keys gone, counts and warnings
+    before work, seq and verified); the SessionStart injection gets a size line at 90% of its limit or more."""
+    FRONT = ["ok", "saved", "open_decisions", "waiting_count", "waiting_dropped_n", "off",
              "notice", "warning", "warning_core", "warning_install", "warning_worktree"]
-    BACK = ["closed_topics", "waiting_dropped", "waiting_added", "decisions_changed", "constraints", "next_action",
+    BACK = ["work", "seq", "verified", "closed_topics", "waiting_dropped", "waiting_added", "decisions_changed", "constraints", "next_action",
             "artifacts_missing", "unreflected", "self_quoted", "ignored_duplicates", "closed_groups", "hooks"]
 
     def setUp(self):
@@ -6686,6 +6687,29 @@ class Release2390Test(Base):
         self.assertNotIn("waiting", out)
         self.assertEqual((out["constraints"], out["next_action"]), (["C1: 게시 금지 [U]"], "n"))   # 제약·다음 행동은 그대로
 
+    def test_hook_warning_size(self):
+        self.assertEqual(len(self.wl.HOOK_WARNING.encode("utf-8")), 237)
+
+    def test_save_warning_prefix(self):
+        before = self.wl.empty_state()
+        after = self.wl.empty_state()
+        before["waiting"] = ["old"] * 999
+        after["waiting"] = ["new"] * 999
+        after["decisions"] = [{}] * 9999
+        ev = {"id": "E99999", "seq": 99999, "changes": {"waiting": after["waiting"]}}
+        (self.d / "off").touch()
+        ends = []
+        for wid in ("t", "w" * 40):
+            out = self.wl.save_result(self.d, "codex", "fresh", wid, ev, [], before, after, [], [], [], [])
+            self.assertEqual((out["work"], out["waiting_dropped_n"], out["off"]), (wid, 999, True))
+            self.assertEqual(out["warning"], self.wl.HOOK_WARNING)
+            self.assert_order(out)
+            raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+            field = ('"warning": ' + json.dumps(out["warning"], ensure_ascii=False)).encode("utf-8")
+            ends.append(raw.index(field) + len(field))
+            self.assertLessEqual(ends[-1], 398)
+        self.assertEqual(ends[0], ends[1])
+
     def test_save_key_order_with_warnings(self):                                                   # (g)
         (self.d / "install.json").write_text(json.dumps({"codex": {"version": "2.1.0", "rules_src_sha": "0" * 64, "installed_at": "x"}}))
         self.save({"decisions": [{"text": "a"}, {"text": "b"}], "waiting": ["w1", "w2"]})
@@ -6699,7 +6723,9 @@ class Release2390Test(Base):
                   "artifacts_missing", "closed_groups", "waiting_dropped_n"):
             self.assertIn(k, out)
         self.assert_order(out)
-        self.assertEqual(list(out)[:7], self.FRONT[:7])
+        self.assertEqual(list(out)[:7], self.FRONT[:5] + ["notice", "warning_install"])
+        start = list(out).index("warning_worktree")
+        self.assertEqual(list(out)[start:start + 5], ["warning_worktree", "work", "seq", "verified", "closed_topics"])
         self.assertEqual(list(out)[-1], "hooks")
         use(self.root, session="s2")                                                                 # Hook 기록이 없는 세션: warning
         out = self.save({"type": "CHECKPOINT", "summary": "s2"}, session="s2")
