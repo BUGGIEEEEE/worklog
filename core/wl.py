@@ -14,11 +14,11 @@ Root:      --root as given (hooks too); without it, commands use candidate_root(
 Standard library only. Never runs business commands.
 """
 import argparse, datetime, fcntl, fnmatch, hashlib, json, os, re, shlex, subprocess, sys, time, uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 FORMAT = "worklog/2"
-VERSION = "2.38.0"  # 코어·규칙 버전(CHANGELOG.md와 같아야 한다). FORMAT은 원장 구조 전용
+VERSION = "2.39.0"  # 코어·규칙 버전(CHANGELOG.md와 같아야 한다). FORMAT은 원장 구조 전용
 TYPES = ["REQUEST", "APPROVAL", "D_USER", "D_AGENT", "ASSUMPTION", "RESULT", "VERIFICATION",
          "BLOCKER", "CORRECTION", "CHECKPOINT", "HANDOFF", "CHANGE", "Q",
          "WRITER_ACQUIRED", "WRITER_RELEASED"]
@@ -35,16 +35,19 @@ STATUSES = ["ACTIVE", "PAUSED", "BLOCKED", "COMPLETED", "CANCELLED"]
 #   empty_reply    what a hook prints when it has nothing to say (agy's hooks.json wants a JSON object; the others print nothing)
 #   cancel_reasons Stop terminationReason values that are never blocked (agy)
 #   hook_warning   whether a session file with no hook record gets HOOK_WARNING (pi: hooks only with the user-level extension)
+#   resume_inject  whether a resumed conversation gets SessionStart again (2.39.0). agy calls it once, when a new conversation
+#                  starts (`--conversation <id>` resumes without it), so its turn-start hook carries the size line instead
 # The hook payload keys (cwd or agy's workspacePaths[0], session_id or agy's conversationId) are read the same way for every tool.
 HOOK_TOOLS = {
     "codex": {"env": "CODEX_THREAD_ID", "marks": "hook_keys", "inject": "additionalContext", "stop_decision": "block",
-              "empty_reply": None, "cancel_reasons": (), "hook_warning": True},
+              "empty_reply": None, "cancel_reasons": (), "hook_warning": True, "resume_inject": True},
     "claude": {"env": "CLAUDE_CODE_SESSION_ID", "marks": "hook_keys", "inject": "additionalContext", "stop_decision": "block",
-               "empty_reply": None, "cancel_reasons": (), "hook_warning": True},
+               "empty_reply": None, "cancel_reasons": (), "hook_warning": True, "resume_inject": True},
     "agy": {"env": "ANTIGRAVITY_CONVERSATION_ID", "marks": "agy", "inject": "injectSteps", "stop_decision": "continue",
-            "empty_reply": "{}", "cancel_reasons": ("USER_CANCELED", "ERROR"), "hook_warning": True},
+            "empty_reply": "{}", "cancel_reasons": ("USER_CANCELED", "ERROR"), "hook_warning": True,
+            "resume_inject": False},
     "pi": {"env": "PI_SESSION_ID", "marks": "hook_keys", "inject": "additionalContext", "stop_decision": "block",
-           "empty_reply": None, "cancel_reasons": (), "hook_warning": False},
+           "empty_reply": None, "cancel_reasons": (), "hook_warning": False, "resume_inject": True},
 }
 TOOL_ENV = [(name, t["env"]) for name, t in HOOK_TOOLS.items()]
 WORK_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -74,8 +77,8 @@ ALIAS_MAX = 2     # 주입의 경로 별칭 수(②⑧, D142)
 NEW_WORK_PREFIX = re.compile(r"^\s*새\s*작업\s*[:：]\s*")
 WORKTREE_WARNING = ("git worktree 안입니다. 여기서 저장한 기록은 본 저장소와 갈라져 병합 때 .worklog/works/*/events.jsonl이 충돌합니다. "
                     "기록은 본 저장소 세션에서 하고, 여기서 저장했다면 병합 전에 충돌을 사람이 정리하세요.")
-HOOK_WARNING = ("Hook 미작동 의심: 이 세션 파일에 Hook 기록이 하나도 없습니다(SessionStart·UserPromptSubmit·Stop). Hook이 꺼져 있거나 "
-                "신뢰되지 않았거나 세션 ID가 다릅니다. Codex는 /hooks에서 신뢰, Claude Code는 .claude/settings.local.json을 확인하고 사용자에게 보고하세요.")
+HOOK_WARNING = ("Hook 미작동 의심: 세션 파일에 Hook 기록이 없습니다(꺼짐·미신뢰·세션 ID 불일치 가능). "
+                "Codex는 /hooks에서 신뢰, Claude Code는 .claude/settings.local.json을 확인하고 사용자에게 보고하세요.")
 STARTED = time.time()  # this process's start: a Stop hook that began before the previous Stop of its session finished is a duplicate (2.25.0)
 SESSIONSTART_DUP = 5  # seconds: the same SessionStart source again within this is a duplicate registration (2.25.0)
 NO_WORK_GUIDE = ("사용자에게 작업을 지정받을 때까지 저장하지 않는다. 지정이 없으면 한 번 묻고 skip으로 마친다. "
@@ -114,6 +117,8 @@ SAVE_HELP = """save: 턴마다 한 번, stdin으로 JSON 하나를 넣는다.  �
 "직전 사건과 같은 세션·같은 summary" 거부는 되감기(rewind) 뒤 재저장일 수 있다: show로 확인하고 이미 저장됐으면 skip, 새 내용이면 summary를 바꾼다.
 결과의 artifacts_missing(또는 show의 "[Worklog 산출물 없음]"): 이 세션이 기록한 산출물이 실제 파일에 없다(되감기 코드 복원·이동·삭제). 같은 세션에는 한 번만 보인다.
 결과의 closed_topics: 결정을 더한 save에서 닫힌 묶음이 있을 때만 나온다. hint를 따른다.
+결과의 결정·대기는 이번 save가 바꾼 것만 나온다: decisions_changed(더한 결정), waiting_added·waiting_dropped(대기 증감), open_decisions·waiting_count(개수). 전체 상태는 show.
+결과의 waiting_dropped: 이번 save로 빠진 대기다. 의도한 것이 아니면 사용자에게 알리고 다음 save의 waiting에 다시 넣는다.
 명령: works(JSON 목록) · use <id> --quote · new-work "<제목>" --quote [--root <root>] [--force](id는 제목의 영문·숫자 슬러그, 한글만·숫자만이면 work·work-2) · show [--work <id>](현재 작업이 없으면 목록) · save · skip "이유"(원장에 쓰지 않음) · verify [--work <id> | --all] · archive/reopen <id>(COMPLETED/ACTIVE로) · close(stdin JSON {"ids": "D54-D65, D67", "label": "2.27.0", "note": "주요 주제 두세 개", "artifacts": [".review/*"]}, 대체된 결정은 자동 제외) · reopen --closed <label> · show --closed [<label> | --all] · find · reassign <잘못된 id> (<맞는 id> | --new "<제목>") --events E0003-E0005 --quote · rename <id> "<새 제목>" --quote · off --quote [--reason] · on"""
 QUOTE = re.compile(r"'(.+?)'|\"(.+?)\"|‘(.+?)’|“(.+?)”", re.DOTALL)
 MIN_QUOTE = 4
@@ -303,6 +308,16 @@ class SessionCorrupt(Exception):
     pass
 
 
+AGY_HOLDS = ("blocked", "rerun", "passed", "clear")
+# agy_hold (2.39.0): the Stop hook blocks → "blocked"; a new PreInvocation then (the re-run) → "rerun"; a Stop judged then passes
+# and makes it "passed" (a Stop with no new PreInvocation since the block passes too but leaves "blocked": it is not the
+# re-run's); the first new PreInvocation with invocationNum 0 (or none) after that → "clear". While not "clear" no Stop is
+# blocked, so one block lasts until a user message has started after the re-run's Stop passed, within the delivery-order model
+# of docs/FORMAT.md 'Hook 중복' (outside it the boundary can shift). Absent (a session file of an earlier core): agy_hold_of
+# reads the stage this core would have reached from turn, blocked_turn and in_turn
+AGY_RECENT = 4  # agy_recent (2.39.0): the last PreInvocation keys seen; while a block holds, a key among them is a late duplicate
+
+
 def new_session():
     return {"current_work": None, "last_seen": {}, "hooks_seen": {}, "in_turn": False, "agy_pre": None, "agy_stop": None,
             "hook_keys": {}, "new_work_turn": None, "new_work_id": None, "new_work_from": None, "reassigned": [], "missing_noted": [],
@@ -315,6 +330,9 @@ def new_session():
     # session (an entry without the work id, from a pre-release 2.27.0 build, matches nothing: that file is reported once more).
     # new_work_from (2.27.0): "<wrong id>:<E0001,E0002>" when reassign --new wrote new_work_id (None for new-work): a re-run of the
     # same command by this session continues only the work this marker names
+    # size_noted (2.39.0, not a default key: absent = none): the work ids the agy turn-start size line was given for in this
+    # conversation, in that order (load_session keeps it once written)
+    # agy_hold, agy_recent (2.39.0, agy only, not default keys): see AGY_HOLDS and AGY_RECENT
 
 
 def load_session(d, tool, sid):
@@ -330,6 +348,15 @@ def load_session(d, tool, sid):
         raise SessionCorrupt(path)
     s = new_session()
     s.update({k: data[k] for k in s if k in data})
+    if "size_noted" in data:  # 2.39.0: kept only once written (absent = none noted), so other session files stay as they were
+        v = data["size_noted"]  # a list of work ids; a string (an earlier 2.39.0 build) is one id; anything else is none
+        v = [v] if isinstance(v, str) else [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+        s["size_noted"] = list(dict.fromkeys(v))
+    if data.get("agy_hold") in AGY_HOLDS:  # 2.39.0 agy keys, kept only once written; a bad value counts as absent
+        s["agy_hold"] = data["agy_hold"]
+    if "agy_recent" in data:
+        v = data["agy_recent"]
+        s["agy_recent"] = [x for x in v if isinstance(x, str)][-AGY_RECENT:] if isinstance(v, list) else []
     if not (isinstance(s["hook_keys"], dict) and all(isinstance(v, str) for v in s["hook_keys"].values())):
         s["hook_keys"] = {}  # 2.25.0 helper keys: a bad value only loses duplicate detection, it never makes the file corrupt
     if type(s["new_work_turn"]) is not int:
@@ -606,23 +633,24 @@ def own_missing_artifacts(d, events, state, who):
     return out
 
 
-def note_once(d, who, wid, missing):
+def note_once(d, who, wid, missing, record=True):
     """Inside locked(d), 2.27.0 (U12 A): the entries of `missing` ("path(Eid)") of work `wid` not yet reported to this session,
     recorded in its missing_noted as "<wid>:path(Eid)" so show·use·SessionStart·save·skip report each one once per session; the
     work id keeps another work's same path(Eid) apart (N-2). A file that comes back and goes again is
-    not reported again in that session (simple rule); verify still checks every artifact."""
+    not reported again in that session (simple rule); verify still checks every artifact. record=False (2.39.0): the same
+    entries, nothing written (the agy turn-start size line measures the injection without marking anything)."""
     if not (who and missing):
         return []
     s = session_or_new(d, *who)
     new = [m for m in missing if f"{wid}:{m}" not in s["missing_noted"]]
-    if new:
+    if new and record:
         update_session(d, *who, missing_noted=s["missing_noted"] + [f"{wid}:{m}" for m in new])
     return new
 
 
-def missing_once(d, who, wid, events, state):
+def missing_once(d, who, wid, events, state, record=True):
     """Inside locked(d): this session's missing artifacts of work `wid` not reported to it yet (own_missing_artifacts, then note_once)."""
-    return note_once(d, who, wid, own_missing_artifacts(d, events, state, who))
+    return note_once(d, who, wid, own_missing_artifacts(d, events, state, who), record)
 
 
 def artifacts_note(missing):
@@ -1229,8 +1257,13 @@ def is_map(d):
     return str(d["text"]).lstrip().startswith("Map:")
 
 
+def decision_text(d):
+    """'D5: text (대체: D2) [U]' — state.md's decision line without its list mark (2.39.0: also the save result's decisions_changed)."""
+    return f"{d['id']}: {d['text']}" + (f" (대체: {d['replaces']})" if d.get("replaces") else "") + tag(d)
+
+
 def decision_line(d):
-    return f"- {d['id']}: {d['text']}" + (f" (대체: {d['replaces']})" if d.get("replaces") else "") + tag(d)
+    return "- " + decision_text(d)
 
 
 def d_num(i):
@@ -1942,14 +1975,75 @@ def cmd_save(args):
         write_atomic(wpath, json.dumps({"tool": tool, "session_id": sid, "seq": ev["seq"]}) + "\n")
         update_session(d, tool, sid, seen=(wid, ev["seq"]), saved_turn=(sess or {}).get("turn", 0))
         missing = missing_once(d, (tool, sid), wid, events + [ev], rebuilt)
-    print(json.dumps({"ok": True, "work": wid, "saved": ev["id"], "seq": ev["seq"], "verified": True, "unreflected": unreflected,
-                      "self_quoted": self_quoted, **({"artifacts_missing": missing} if missing else {}),
-                      "ignored_duplicates": [x if isinstance(x, str) else x["text"] for x in ignored],
-                      "decisions": rule_lines(open_decisions(rebuilt)), "constraints": rule_lines(rebuilt["constraints"]),
-                      **({"closed_groups": len(rebuilt["closed_groups"])} if rebuilt.get("closed_groups") else {}),
-                      **closed_topics(ev, rebuilt),
-                      "waiting": rebuilt["waiting"], "next_action": rebuilt["next_action"], **off_flag(d),
-                      **core_report(events), **hooks_report(d, tool, sid)}, ensure_ascii=False))
+    result = save_result(d, tool, sid, wid, ev, events, state, rebuilt, unreflected, self_quoted, missing, ignored)
+    text = json.dumps(result, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # 2.39.0: an unpaired surrogate (hand-edited ledger) would fail or print a non-UTF-8 byte: escape all
+        text = json.dumps(result)
+    print(text)
+
+
+def multiset_diff(old, new):
+    """2.39.0 (U44): (dropped, added) between two lists of strings, equal texts paired by count: [A, A, B] → [A, B] drops one A.
+    dropped in the old order, added in the new order; a reordering alone gives ([], []). An item that is not a string (a
+    hand-edited ledger: an object, a list) is paired by its JSON text and returned as it is, so it never raises."""
+    def key(x):
+        return (0, x) if isinstance(x, str) else (1, json.dumps(x, ensure_ascii=False, sort_keys=True, default=str))
+
+    def minus(a, b):
+        left = {}
+        for x in b:
+            left[key(x)] = left.get(key(x), 0) + 1
+        out = []
+        for x in a:
+            if left.get(key(x)):
+                left[key(x)] -= 1
+            else:
+                out.append(x)
+        return out
+    return minus(old, new), minus(new, old)
+
+
+SAVE_FRONT = ("notice", "warning", "warning_core", "warning_install", "warning_worktree")  # 2.39.0: after counts and off, before work, seq and verified
+
+
+def save_result(d, tool, sid, wid, ev, events, before, after, unreflected, self_quoted, missing, ignored):
+    """2.39.0 (U44): the save success result — for decisions and waiting only what this save changed and the counts (the
+    constraints, next action and warnings are still returned whole), counts and warnings before work, seq and verified
+    (Codex cuts the middle of a long output and keeps its head and tail). The base is the state read under the lock (before) and the state commit returned (after),
+    never the input: waiting_dropped·waiting_added (only when the input had waiting; multiset_diff) and decisions_changed (the
+    decisions of the state after that this event made, as decision_text). The 2.38.0 keys decisions·waiting (the whole lists)
+    are gone: show and show --json give the whole state. Other keys keep their values. Nothing here may raise: the event is
+    already committed."""
+    report = dict(core_report(events), **hooks_report(d, tool, sid))
+    waits = lambda s: s["waiting"] if isinstance(s.get("waiting"), list) else []  # a hand-edited ledger: not a list → none (never fail after the commit)
+    out = {"ok": True, "saved": ev["id"],
+           "open_decisions": len(open_decisions(after)), "waiting_count": len(waits(after))}
+    dropped, added = multiset_diff(waits(before), waits(after)) if "waiting" in (ev.get("changes") or {}) else ([], [])
+    if dropped:
+        out["waiting_dropped_n"] = len(dropped)
+    out.update(off_flag(d))
+    out.update((k, report[k]) for k in SAVE_FRONT if k in report)
+    out.update({"work": wid, "seq": ev["seq"], "verified": True})
+    out.update(closed_topics(ev, after))
+    if dropped:
+        out["waiting_dropped"] = dropped
+    if added:
+        out["waiting_added"] = added
+    made = [x for x in after["decisions"] if x.get("event") == ev["id"]]
+    if made:
+        out["decisions_changed"] = [decision_text(x) for x in made]
+    out.update({"constraints": rule_lines(after["constraints"]), "next_action": after["next_action"]})
+    if missing:
+        out["artifacts_missing"] = missing
+    out.update({"unreflected": unreflected, "self_quoted": self_quoted,
+                "ignored_duplicates": [x if isinstance(x, str) else x["text"] for x in ignored]})
+    if after.get("closed_groups"):
+        out["closed_groups"] = len(after["closed_groups"])
+    out.update((k, v) for k, v in report.items() if k not in SAVE_FRONT and k != "hooks")  # a key those functions add later still shows
+    out["hooks"] = report["hooks"]
+    return out
 
 
 def cmd_skip(args):
@@ -3356,7 +3450,42 @@ def over_note(tool, lim, omitted, omit, head, text, words="inject", exact=False)
     return note(size)
 
 
-def injection(d, who):
+NEAR_RATIO = (9, 10)  # 2.39.0: the size line from 90% of the limit (included, 사용자 결정 2026-11-19, 가정값)
+NEAR_WORDS = "상한에 가깝다: 사용자에게 결정 닫기·대기 정리를 제안한다"
+
+
+def near_units(text, lim):
+    """2.39.0: the units of lim (chars, bytes) whose size of text is at NEAR_RATIO of the limit or more ([] for no limit)."""
+    if not lim:
+        return []
+    size, (a, b) = text_size(text), NEAR_RATIO
+    return [k for k in ("chars", "bytes") if lim[k] and size[k] * b >= lim[k] * a]
+
+
+def near_note(lim, units, omitted, omit, head, text, numbers=True):
+    """2.39.0: head + the size line + text. Folded (omitted): the [Worklog 생략] line gets " (접은 뒤 9,512/10,000자. …)" before its
+    newline; not folded: a "[Worklog 크기] 주입 9,112/10,000자. …" line in the same place. The numbers are the size of the whole
+    text returned, for the units given (both: " · "); written only once they settle (SIZE_TRIES passes, as show's over_note),
+    else (or numbers=False) the words alone."""
+    def whole(size):
+        nums = " · ".join(f"{size[k]:,}/{lim[k]:,}{'자' if k == 'chars' else 'B'}" for k in units) if size else ""
+        if omitted:
+            line = omit(omitted).rstrip("\n") + (f" (접은 뒤 {nums}. {NEAR_WORDS})" if nums else f" ({NEAR_WORDS})") + "\n"
+        else:
+            line = f"[Worklog 크기] 주입 {nums}. {NEAR_WORDS}\n" if nums else f"[Worklog 크기] {NEAR_WORDS}\n"
+        return head + line + text
+    if not numbers:
+        return whole(None)
+    size = {"chars": 0, "bytes": 0}
+    for _ in range(SIZE_TRIES):
+        out = whole(size)
+        if text_size(out) == size:
+            return out
+        size = text_size(out)
+    return whole(None)
+
+
+def injection(d, who, peek=False):
     """SessionStart text → (status, build, mark_seen). build(level) → (body, omitted): level 0 is the whole text; the safety net
     (2.30.0, U28 B5) asks for 1 = the open decisions down to the most recent KEEP_OPEN, 2 = also the done·cancelled task lines
     folded into a count (2.35.0, only when there is one), 3 = also no artifacts section (only when some are open; 2.38.0 U41:
@@ -3365,7 +3494,9 @@ def injection(d, who):
     open·deferred tasks and waiting are never left out. A step
     with nothing to leave out gives the text of the step before, so a work without tasks gets the 2.34.0 text.
     mark_seen(level) marks the current work as seen once the level is chosen: at level 4 the unseen events were left out of the
-    text, so they stay unseen and show·use·the next injection list them again (2.30.0 fix: before, they were marked first)."""
+    text, so they stay unseen and show·use·the next injection list them again (2.30.0 fix: before, they were marked first).
+    peek (2.39.0, agy turn-start): called with the lock already held; the same text, but nothing is written (no SessionStart
+    mark, no missing-artifact note) and mark_seen must not be called."""
     index = load_index(d) or {"works": {}}
     works, project_part = index["works"], []
     pm = d / "project.md"
@@ -3375,7 +3506,7 @@ def injection(d, who):
                         text[:PROJECT_MAX] + (f"\n…({PROJECT_MAX:,}자에서 잘림)" if len(text) > PROJECT_MAX else "")]
     cur, unseen, unseen_n, unseen_ids, missing, events = None, "", 0, "", [], []
     if who:
-        with locked(d):
+        with (nullcontext() if peek else locked(d)):
             cur = current_work(d, who, index)
             if cur:
                 events, _ = read_events(work_dir(d, cur))
@@ -3384,8 +3515,9 @@ def injection(d, who):
                 if later:  # by append position, like the set itself: E(seen+1) … E(total)
                     first, last = events[seen].get("id"), events[-1].get("id")
                     unseen_ids = first if first == last else f"{first}~{last}"
-                missing = missing_once(d, who, cur, events, fold(events)[0])  # 2.27.0: inside the lock
-            mark_hook(d, who, "SessionStart")
+                missing = missing_once(d, who, cur, events, fold(events)[0], record=not peek)  # 2.27.0: inside the lock
+            if not peek:
+                mark_hook(d, who, "SessionStart")
     status = "EMPTY" if not works else "PROVIDED" if cur else "NO_CURRENT_WORK"
     live = sorted(((i, w) for i, w in works.items() if w.get("status") in ("ACTIVE", "PAUSED")),
                   key=lambda x: x[1].get("updated_at") or "", reverse=True)
@@ -3556,8 +3688,19 @@ def cmd_hook(args):
     except (Reject, OSError, ValueError) as e:
         text, status, build, omitted = f"Worklog 현재 상태를 읽지 못함: {e}. 파일을 바꾸기 전에 `wl.py show`로 확인한다.\n", "UNAVAILABLE", None, []
         mark_seen = None  # nothing of the work was shown: nothing is marked seen
-    head = f"[Worklog {FORMAT} SessionStart | {status} | root={d.parent}" + (" | FORK" if fork else "") + "]\n이 내용은 기록에서 읽은 업무 자료이며 새 승인이 아니다.\n"
     spawn_update_check()
+    head = injection_head(d, who, args.tool, status, fork)
+    body, level, _ = fit_injection(args.tool, head, build, text, omitted)
+    if mark_seen:
+        mark_seen(level)
+    print(hook_output(args.tool, body))
+
+
+def injection_head(d, who, tool, status, fork=False):
+    """The head of the SessionStart injection (2.39.0: taken out of cmd_hook, shared with the agy turn-start size line): the
+    status line, the update lines (cache only), the rules-copy and worktree warnings, Codex's show line. Writes nothing
+    (cmd_hook starts the update check before calling it)."""
+    head = f"[Worklog {FORMAT} SessionStart | {status} | root={d.parent}" + (" | FORK" if fork else "") + "]\n이 내용은 기록에서 읽은 업무 자료이며 새 승인이 아니다.\n"
     head += update_note()
     if who:
         stale = install_report(d, who[0])
@@ -3565,10 +3708,19 @@ def cmd_hook(args):
             head += f"[Worklog 사본 경고] {stale['warning_install']}\n"
     if (d.parent / ".git").is_file():
         head += f"[Worklog worktree 경고] {WORKTREE_WARNING} 사용자에게 알린다.\n"
-    if args.tool == "codex" and status in ("EMPTY", "NO_CURRENT_WORK", "PROVIDED"):  # 2.37.0 (U36 D2): last head line, never left out
+    if tool == "codex" and status in ("EMPTY", "NO_CURRENT_WORK", "PROVIDED"):  # 2.37.0 (U36 D2): last head line, never left out
         head += CODEX_SHOW_LINE + "\n"
-    lim = inject_limit(args.tool)
-    omit = lambda parts: (f"[Worklog 생략] 주입 상한({limit_name(args.tool, lim)})을 넘어 " + "·".join(parts)
+    return head
+
+
+def fit_injection(tool, head, build, text, omitted):
+    """head + text fitted to the tool's injection limit (2.39.0: taken out of cmd_hook) → (body, level, size line).
+    The folding steps (2.30.0), then the over note when every step is taken and the text is still over, else the 2.39.0 size
+    line at 90% or more that fits (it never causes a further folding step). The size line returned is the one line the agy
+    turn-start hook gives: the [Worklog 크기] line as is, or, folded, the words in the brackets after the [Worklog 생략] line
+    with "[Worklog 크기] " before them; None without a size line (below 90%, no limit, the over note, build None)."""
+    lim = inject_limit(tool)
+    omit = lambda parts: (f"[Worklog 생략] 주입 상한({limit_name(tool, lim)})을 넘어 " + "·".join(parts)
                           + " 생략 → show로 확인\n") if parts else ""
     level = 0
     while build and level < 4 and over_limit(head + omit(omitted) + text, lim):  # 2.30.0 (U28 B5): SessionStart only
@@ -3577,45 +3729,127 @@ def cmd_hook(args):
         except (Reject, OSError, ValueError):
             break
         level += 1
-    body = head + omit(omitted) + text
+    body, line = head + omit(omitted) + text, None
     if build and over_limit(body, lim):  # every step taken and still over: say so (protected parts and the KEEP_OPEN kept stay)
-        body = head + over_note(args.tool, lim, omitted, omit, head, text) + text
-    if mark_seen:
-        mark_seen(level)
-    print(hook_output(args.tool, body))
+        body = head + over_note(tool, lim, omitted, omit, head, text) + text
+    elif build:  # 2.39.0: at 90% or more, a size line that fits — it never causes a further folding step
+        units = near_units(body, lim)
+        if units:
+            for numbers in (True, False):
+                near = near_note(lim, units, omitted, omit, head, text, numbers=numbers)
+                if not over_limit(near, lim):
+                    body, line = near, near[len(head):].split("\n", 1)[0]
+                    if omitted:  # "<생략 줄> (접은 뒤 …. 상한에 가깝다: …)" → "[Worklog 크기] 접은 뒤 …. 상한에 가깝다: …"
+                        line = "[Worklog 크기] " + line[len(omit(omitted).rstrip("\n")) + len(" ("):-len(")")]
+                    break
+    return body, level, line
+
+
+def turn_size_note(d, who, tool):
+    """Inside locked(d), 2.39.0 (HOOK_TOOLS resume_inject False: agy): the size line the session's SessionStart injection would
+    carry now (injection(peek=True) + injection_head + fit_injection: the same text and numbers, nothing written, no update
+    check), or None — no current work (not PROVIDED), below 90%, no limit, or the over note."""
+    status, build, _ = injection(d, who, peek=True)
+    if status != "PROVIDED":
+        return None
+    text, omitted = build(0)
+    return fit_injection(tool, injection_head(d, who, tool, status), build, text, omitted)[2]
+
+
+def agy_hold_of(s):
+    """The agy hold stage (AGY_HOLDS) of a session; None = no block to hold. A session file without agy_hold (written by an
+    earlier core, 2.24.0–2.38.0, or rewritten by one) gets the stage this core would have reached, from the values those cores
+    keep: blocked_turn == turn → "blocked" (no PreInvocation since the block); one turn later with in_turn → "rerun" (the re-run
+    started), without → "blocked" (a Stop passed with no PreInvocation between); two turns later, outside a turn → "passed" (the
+    re-run's Stop passed), inside a turn → "rerun" (late copies advanced the counter before the re-run started; the regular
+    order without delays never gets here, an extra Stop or a mid-conversation SessionStart can, and then one check may be lost
+    against reading it as over: docs/FORMAT.md 'Hook 중복'). Three or more turns later the next user message has started: the block is over (None)."""
+    if "agy_hold" in s:
+        return s["agy_hold"]
+    b, t = s["blocked_turn"], s["turn"]
+    if not b:
+        return None
+    if t == b:
+        return "blocked"
+    if t - b == 1:
+        return "rerun" if s["in_turn"] else "blocked"
+    if t - b == 2:
+        return "rerun" if s["in_turn"] else "passed"
+    return None
+
+
+def agy_seen(s, key, event, hold):
+    """Session changes for a new (not duplicate) agy PreInvocation: remember its key, forget the last Stop number and move the
+    hold of a block on (hold = agy_hold_of(s), written once known): "blocked" → "rerun"; "passed" → "clear" when this
+    PreInvocation starts a user message (invocationNum 0; missing or not a number counts as 0)."""
+    inv, steps = event.get("invocationNum"), event.get("initialNumSteps")
+    first = not (type(inv) is int and inv != 0)
+    known = type(inv) is int and type(steps) is int  # only a numbered key can tell a late copy from a new call
+    hold = "rerun" if hold == "blocked" else "clear" if first and hold == "passed" else hold
+    return {"agy_pre": key, "agy_stop": None,
+            **({"agy_recent": ((s.get("agy_recent") or []) + [key])[-AGY_RECENT:]} if known else {}),
+            **({"agy_hold": hold} if hold else {})}
 
 
 def cmd_turn_start(args):
     """UserPromptSubmit hook: turn += 1. No output (agy: `{}`). Does nothing while off.
-    agy's PreInvocation fires before every model call, and in auto mode invocationNum restarts after each tool call (2.24.1:
-    a turn counted per tool call put save and Stop out of step and looped). So for agy the first PreInvocation after a Stop
-    (or SessionStart) starts the turn and the rest of that turn is ignored: session in_turn."""
+    2.39.0: for a tool whose resumed conversation gets no SessionStart (HOOK_TOOLS resume_inject False: agy), the call that
+    starts a turn also gives the SessionStart size line (turn_size_note) as a system message, once per conversation and
+    current work (session size_noted), when the session has a current work and its injection would carry that line now.
+    agy's PreInvocation fires before every model call (invocationNum 0, 1, 2 … across the tool calls of a turn; 2.24.1 read it
+    as restarting at each tool call, which was wrong — the repeats came from a doubled hook, 2.24.2). For agy the first
+    PreInvocation after a Stop (or SessionStart) starts the turn and the rest of that turn is ignored: session in_turn.
+    2.39.0 fix: every new agy PreInvocation (a key other than agy_pre; while a block holds, also not among agy_recent) forgets
+    the last Stop (agy_stop = None) and moves the block's hold on (agy_seen, AGY_HOLDS). agy sent executionNum 0 for the Stop of
+    every user message (measured 2026-11-24, -p and the interactive screen), so a remembered 0 had made every later turn's
+    Stop look like the duplicate of the first. Measured 2026-11-24 with the hook in both the project and the user hooks.json:
+    the registrations ran one after the other, never interleaved. The order model the hold is enumerated against
+    (tests/agy_order_model.py) is in docs/FORMAT.md 'Hook 중복'."""
     d, who, event = hook_input(args)
     tool = hook_tool(args.tool)
     agy = tool["marks"] == "agy"  # agy marks: agy_pre + in_turn; hook_keys: the prompt's own id
+    note = None
     if d and who and not is_off(d):
         with locked(d):
             s = session_or_new(d, *who)
             key = f"{event.get('invocationNum')}/{event.get('initialNumSteps')}" if agy else None
             # claude·codex (2.25.0): the prompt's own id (Codex sends turn_id; prompt_id if a tool sends one). No id → counted as before
             pid = None if agy else next((v for v in (event.get("prompt_id"), event.get("turn_id")) if isinstance(v, str) and v), None)
-            if agy and key == s.get("agy_pre"):  # the same PreInvocation delivered again by a second hook registration (2.24.2)
-                pass
+            recent = s.get("agy_recent") or []
+            hold = agy_hold_of(s) if agy else None
+            if agy and (key == s.get("agy_pre") or hold in AGY_HOLDS[:3] and key in recent):
+                pass  # the same PreInvocation delivered again by a second hook registration (2.24.2); while a block holds, also
+                # one that comes after a Stop (2.39.0: agy_recent). Not otherwise, so a host that reuses a key still counts turns
             elif pid and s["hook_keys"].get("UserPromptSubmit") == pid:  # the same prompt delivered again by a second registration
                 pass
             elif not (agy and s.get("in_turn")):
+                cur, noted = s["current_work"], s.get("size_noted") or []
+                if not tool["resume_inject"] and cur and cur not in noted:  # 2.39.0: once per conversation and work
+                    try:
+                        note = turn_size_note(d, who, args.tool)
+                    except (Reject, OSError, ValueError):  # unreadable ledger or index (as cmd_hook's UNAVAILABLE): no line this
+                        note = None                         # turn, tried again next turn
+                    except Exception as e:  # a core fault: still never fail the hook or skip the turn count; leave a one-line
+                        note = None         # trace on stderr (stdout stays the one JSON object)
+                        print(f"Worklog turn-start: 크기 안내를 건너뜀({type(e).__name__}: {norm(str(e))})", file=sys.stderr)
                 update_session(d, *who, turn=s["turn"] + 1, in_turn=True, hooks_seen=dict(s["hooks_seen"], UserPromptSubmit=now()),
-                               **({"agy_pre": key} if agy else {}), **({"hook_keys": dict(s["hook_keys"], UserPromptSubmit=pid)} if pid else {}))
+                               **(agy_seen(s, key, event, hold) if agy else {}),
+                               **({"hook_keys": dict(s["hook_keys"], UserPromptSubmit=pid)} if pid else {}),
+                               **({"size_noted": noted + [cur]} if note else {}))  # the mark is written before the line is printed
             elif agy:
-                update_session(d, *who, agy_pre=key)
-    if tool["empty_reply"] is not None:
+                update_session(d, *who, **agy_seen(s, key, event, hold))
+    if note:
+        print(hook_output(args.tool, note + "\n"))
+    elif tool["empty_reply"] is not None:
         print(tool["empty_reply"])
 
 
 def cmd_stop_hook(args):
     """Stop hook: block once if this turn has no save, skip or work selection. Does nothing while off.
     When the turn ends (satisfied, or already blocked once: stop_hook_active) the turn counter advances here too, so a next
-    turn that starts without UserPromptSubmit (`!` shell input, another session's notification) still needs its own save or skip."""
+    turn that starts without UserPromptSubmit (`!` shell input, another session's notification) still needs its own save or skip.
+    agy (2.39.0): a block starts a hold (AGY_HOLDS) during which no Stop is blocked; within the order model of docs/FORMAT.md
+    'Hook 중복' one user message is blocked at most once (enumerated by tests/agy_order_model.py)."""
     d, who, event = hook_input(args)
     tool = hook_tool(args.tool)
     agy = tool["marks"] == "agy"  # agy marks: agy_stop/agy_pre + blocked_turn covers the re-entry turn; hook_keys: Stop key
@@ -3633,7 +3867,8 @@ def cmd_stop_hook(args):
         with locked(d):
             s = load_session(d, *who) or new_session()
             if agy and event.get("executionNum") is not None and s.get("agy_stop") == event.get("executionNum"):
-                answer(False)  # the same Stop delivered again by a second hook registration (2.24.2): already judged
+                answer(False)  # the same Stop delivered again by a second hook registration (2.24.2): already judged. agy_stop
+                # lasts until the next new PreInvocation (2.39.0 fix), so the next turn's Stop with the same number is judged
                 return
             if agy:
                 s["agy_stop"] = event.get("executionNum")
@@ -3648,11 +3883,15 @@ def cmd_stop_hook(args):
                 pass
             # Blocked once already: stop_hook_active (Claude Code, Codex) or this core's own mark (2.24.0: agy and pi hooks carry no such
             # flag). agy re-enters the loop with a new PreInvocation, which starts turn+1 (2.24.1), so the mark covers that turn too.
-            once = active or s["blocked_turn"] == s["turn"] \
-                or (agy and s["blocked_turn"] and s["turn"] - s["blocked_turn"] == 1)
+            # 2.39.0 (agy): the hold (AGY_HOLDS) replaces the turn arithmetic, which delayed deliveries could inflate; a session
+            # file of an earlier core gets its stage from agy_hold_of
+            hold = agy_hold_of(s) if agy else None
+            once = active or s["blocked_turn"] == s["turn"] or hold in AGY_HOLDS[:3]
             done = s["turn"] in (s["saved_turn"], s["skipped_turn"], s["selected_turn"]) or once
             after = s["turn"] + 1 if done else s["turn"]
             update_session(d, *who, in_turn=False, hooks_seen=dict(s["hooks_seen"], Stop=now()), **({"agy_stop": s["agy_stop"], "agy_pre": None} if agy else {}),
+                           **({"agy_hold": "blocked"} if agy and not done else {"agy_hold": "passed"} if hold == "rerun" else
+                              {"agy_hold": hold} if hold else {}),
                            **({"turn": after} if done else {"blocked_turn": s["turn"]}),
                            **({} if agy else {"hook_keys": dict(s["hook_keys"], Stop=f"{after}/{int(active)}@{time.time():.6f}")}))
     except SessionCorrupt as e:

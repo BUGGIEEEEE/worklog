@@ -3098,7 +3098,7 @@ class AutoConnectTest(Base):
                      "제약 문장을 본문에 옮겨 적지 않는다", "기록이 바뀌었습니다", "소스 코드를 읽을 필요는 없다", "작업 선택 — 사용자가 지정한다"):
             self.assertNotIn(gone, wl.SAVE_HELP)                                                # 규칙과 겹치는 9줄·거부 처리·명령 목록
         tail = wl.SAVE_HELP.split("\n}\n", 1)[1].split("\n")
-        self.assertEqual(len(tail), 5)                                                          # 2.38.0 U42: closed_topics 한 줄
+        self.assertEqual(len(tail), 7)                                                          # 2.38.0 U42: closed_topics 한 줄. 2.39.0 U44: 결과 두 줄
         self.assertTrue(tail[-1].startswith("명령: works(JSON 목록) · use <id> --quote · new-work"))  # 명령 목록 한 줄
         for back in ("id는 제목의 영문·숫자 슬러그, 한글만·숫자만이면 work·work-2", "show [--work <id>](현재 작업이 없으면 목록)",
                      "archive/reopen <id>(COMPLETED/ACTIVE로)", '"artifacts_moved": {',            # 2.26.0 (F09): 되살린 안내
@@ -3748,7 +3748,8 @@ class FinalPlanTest(unittest.TestCase):
         out = self.ok(run(self.root, "save", {"type": "REQUEST", "summary": "x", "quote": "q"}, tool="claude"))
         self.assertEqual(out["hooks"], {"session_start": False, "turn_start": False, "stop": False})
         self.assertIn("Hook 미작동 의심", out["warning"])
-        self.assertIn("하나도 없습니다", out["warning"])
+        self.assertEqual(out["warning"], "Hook 미작동 의심: 세션 파일에 Hook 기록이 없습니다(꺼짐·미신뢰·세션 ID 불일치 가능). "
+                         "Codex는 /hooks에서 신뢰, Claude Code는 .claude/settings.local.json을 확인하고 사용자에게 보고하세요.")
         self.assertIn("[Worklog Hook 경고]", use(self.root, "t", tool="claude")[1])
         hook(self.root, "hook")  # SessionStart만 돌았다(`!` 셸 입력·다른 세션 알림으로 시작한 턴): Hook은 동작 중 → 경고 없음 (2.16.0)
         out = self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "y0"}, tool="claude"))
@@ -4814,7 +4815,9 @@ class Release2300Test(Base):
         self.ok(self.close(ids="D1", label="v1", note="표"))
         out = self.ok(run(self.root, "save", {"type": "RESULT", "summary": "a", "artifacts": [{"path": "a.md"}],
                                               "check": {"D2": "'제목은 굵게 쓴다'"}}))                  # 닫힌 D1은 check 대상 아님
-        self.assertEqual(out["decisions"], ["D2: 제목은 굵게 [U]"])
+        self.assertNotIn("decisions_changed", out)                                                     # 2.39.0: 결정을 더하지 않은 save
+        self.assertEqual(out["open_decisions"], 1)                                                     # 닫힌 D1은 세지 않는다
+        self.assertNotIn("decisions", out)
         self.assertEqual(self.events()[-1]["check"], {"D2": "'제목은 굵게 쓴다'"})
         self.ok(run(self.root, "reopen", extra=["--closed", "v1"]))
         self.refused(run(self.root, "save", {"type": "RESULT", "summary": "b", "artifacts": [{"path": "a.md"}],
@@ -4908,7 +4911,7 @@ class Release2300Test(Base):
             self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": f"새 {tool}"}, session="s2"))
             text = ctx(tool, self.home(inject_limit=conf), f"{tool}1")
             line = next(x for x in text.splitlines() if x.startswith("[Worklog 생략]"))
-            self.assertEqual(line, f"[Worklog 생략] 주입 상한({unit})을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인")
+            self.assertTrue(line.startswith(f"[Worklog 생략] 주입 상한({unit})을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인 (접은 뒤 "), line)  # 2.39.0: 상한의 90% 이상이라 크기 안내가 붙는다
             self.assertNotIn("- D5: 결정 5", text)                                                       # 오래된 열린 결정부터
             self.assertIn("- D11: 결정 11", text)
             self.assertIn("- D1: Map: README를 먼저 본다", text.split("## 유효 결정")[1])                  # Map 보호(목록에도 남음)
@@ -6580,3 +6583,1514 @@ class Release2380U41Test(Base):
         self.record(["./STATE"])                                                                       # 같은 파일을 ./STATE로 다시 기록
         self.assertEqual(g("./STATE 를 본다"), ["./STATE"])                                                # 기록된 ./STATE: ①로 일치(표시는 최근 표기)
         self.assertEqual(g("STATE 를 본다"), [])
+
+
+class Release2390Test(Base):
+    """2.39.0 (U44): the save result carries what the save changed and the counts (decisions·waiting keys gone, counts and warnings
+    before work, seq and verified); the SessionStart injection gets a size line at 90% of its limit or more."""
+    FRONT = ["ok", "saved", "open_decisions", "waiting_count", "waiting_dropped_n", "off",
+             "notice", "warning", "warning_core", "warning_install", "warning_worktree"]
+    BACK = ["work", "seq", "verified", "closed_topics", "waiting_dropped", "waiting_added", "decisions_changed", "constraints", "next_action",
+            "artifacts_missing", "unreflected", "self_quoted", "ignored_duplicates", "closed_groups", "hooks"]
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.d = self.root / ".worklog"
+        self.ok(new_work(self.root, "t"))
+        self.wl = load_wl()
+        self.n = 0
+
+    def save(self, payload, session="s1", extra=()):
+        self.n += 1
+        return self.ok(run(self.root, "save", dict({"type": "REQUEST", "summary": f"s{self.n}", "quote": "q"}, **payload),
+                           session=session, extra=extra))
+
+    def state(self):
+        return json.loads((self.d / "works/t/state.json").read_text())
+
+    def home(self, **config):
+        h = Path(tempfile.mkdtemp())
+        (h / "config.json").write_text(json.dumps(dict({"update": "off"}, **config)))
+        return {"WL_HOME": str(h)}
+
+    def assert_order(self, out):
+        self.assertEqual(list(out), [k for k in self.FRONT + self.BACK if k in out])
+
+    # --- save 결과 ---
+    def test_save_decisions_changed_and_counts(self):                                              # (a)
+        out = self.save({"decisions": [{"text": "a"}, {"text": "b", "source": "model"}]})
+        self.assertEqual(out["decisions_changed"], ["D1: a [U]", "D2: b [M]"])
+        self.assertEqual((out["open_decisions"], out["waiting_count"]), (2, 0))
+        out = self.save({"type": "RESULT", "summary": "결과만"})
+        self.assertNotIn("decisions_changed", out)                                                   # 결정 없음: 키 없음
+        self.assertEqual(out["open_decisions"], 2)
+        out = self.save({"type": "D_AGENT", "summary": "m", "decisions": [{"text": "c"}]})
+        self.assertEqual(out["decisions_changed"], ["D3: c [M]"])
+        self.assertEqual(out["open_decisions"], 3)
+        self.assert_order(out)
+
+    def test_save_replace_open_and_closed(self):                                                   # (b)
+        self.save({"decisions": [{"text": t} for t in ("a", "b", "c")]})
+        out = self.save({"decisions": [{"text": "a2", "replaces": "D1"}]})                        # 열린 결정 대체: 수 그대로
+        self.assertEqual(out["decisions_changed"], ["D4: a2 (대체: D1) [U]"])
+        self.assertEqual(out["open_decisions"], 3)
+        self.ok(run(self.root, "close", {"ids": "D2", "label": "v1", "note": "n"}))
+        out = self.save({"type": "CHECKPOINT", "summary": "닫은 뒤"})
+        self.assertEqual(out["open_decisions"], 2)                                                   # 닫힌 D2는 세지 않는다
+        out = self.save({"decisions": [{"text": "b2", "replaces": "D2"}]})                        # 닫힌 결정 대체: 수가 는다
+        self.assertEqual(out["decisions_changed"], ["D5: b2 (대체: D2) [U]"])
+        self.assertEqual(out["open_decisions"], 3)
+
+    def test_save_duplicates_not_in_decisions_changed(self):                                       # (c)
+        self.save({"decisions": [{"text": "a"}]})
+        out = self.save({"decisions": [{"text": "a"}, {"text": "new"}]})
+        self.assertEqual(out["decisions_changed"], ["D2: new [U]"])
+        self.assertEqual(out["ignored_duplicates"], ["a"])
+        out = self.save({"decisions": [{"text": "a"}]})
+        self.assertNotIn("decisions_changed", out)
+        self.assertEqual(out["ignored_duplicates"], ["a"])
+        self.assertEqual(out["open_decisions"], 2)
+
+    def test_save_waiting_changes(self):                                                           # (d)
+        A, A2, B = "확인 필요: A", "확인 필요: A(고침)", "B 대기"
+        out = self.save({"waiting": [A, A, B]})
+        self.assertEqual((out["waiting_added"], out["waiting_count"]), ([A, A, B], 3))
+        self.assertFalse({"waiting_dropped", "waiting_dropped_n"} & set(out))
+        for payload in ({}, {"waiting": [A, A, B]}):                                                 # 입력 생략·같은 목록: 증감 없음
+            out = self.save(payload)
+            self.assertFalse({"waiting_added", "waiting_dropped", "waiting_dropped_n"} & set(out), out)
+            self.assertEqual(out["waiting_count"], 3)
+        out = self.save({"waiting": [A, B]})                                                         # 반복 항목: A 한 건 빠짐
+        self.assertEqual((out["waiting_dropped"], out["waiting_dropped_n"], out["waiting_count"]), ([A], 1, 2))
+        self.assertNotIn("waiting_added", out)
+        self.assert_order(out)
+        out = self.save({"waiting": [B, A]})                                                         # 재정렬: 증감 없음
+        self.assertFalse({"waiting_added", "waiting_dropped", "waiting_dropped_n"} & set(out), out)
+        out = self.save({"waiting": [B, A2]})                                                        # 문구 수정: 옛 빠짐 + 새 더함
+        self.assertEqual((out["waiting_dropped"], out["waiting_added"], out["waiting_dropped_n"]), ([A], [A2], 1))
+        out = self.save({"waiting": []})                                                             # 빈 목록: 옛 순서로 모두 빠짐
+        self.assertEqual((out["waiting_dropped"], out["waiting_dropped_n"], out["waiting_count"]), ([B, A2], 2, 0))
+        self.assertNotIn("waiting_added", out)
+        self.assertEqual(self.wl.multiset_diff(["x", "y", "x", "z"], ["z", "x", "w"]), (["y", "x"], ["w"]))
+
+    def test_save_ts_past_waiting_unchanged(self):                                                 # (e)
+        self.save({"waiting": ["지금 대기"]})
+        out = self.save({"type": "CHECKPOINT", "summary": "옛 사건", "waiting": ["옛 대기"]}, extra=["--ts", "2020-01-01T00:00:00Z"])
+        self.assertFalse({"waiting_added", "waiting_dropped", "waiting_dropped_n"} & set(out), out)   # 지금의 대기는 그대로
+        self.assertEqual(out["waiting_count"], 1)
+        self.assertEqual(self.state()["waiting"], ["지금 대기"])
+
+    def test_save_old_keys_gone(self):                                                             # (f)
+        out = self.save({"decisions": [{"text": "a"}], "constraints": ["게시 금지"], "waiting": ["w"], "next_action": "n"})
+        self.assertNotIn("decisions", out)
+        self.assertNotIn("waiting", out)
+        self.assertEqual((out["constraints"], out["next_action"]), (["C1: 게시 금지 [U]"], "n"))   # 제약·다음 행동은 그대로
+
+    def test_hook_warning_size(self):
+        self.assertEqual(len(self.wl.HOOK_WARNING.encode("utf-8")), 237)
+
+    def test_save_warning_prefix(self):
+        before = self.wl.empty_state()
+        after = self.wl.empty_state()
+        before["waiting"] = ["old"] * 999
+        after["waiting"] = ["new"] * 999
+        after["decisions"] = [{}] * 9999
+        ev = {"id": "E99999", "seq": 99999, "changes": {"waiting": after["waiting"]}}
+        (self.d / "off").touch()
+        ends = []
+        for wid in ("t", "w" * 40):
+            out = self.wl.save_result(self.d, "codex", "fresh", wid, ev, [], before, after, [], [], [], [])
+            self.assertEqual((out["work"], out["waiting_dropped_n"], out["off"]), (wid, 999, True))
+            self.assertEqual(out["warning"], self.wl.HOOK_WARNING)
+            self.assert_order(out)
+            raw = json.dumps(out, ensure_ascii=False).encode("utf-8")
+            field = ('"warning": ' + json.dumps(out["warning"], ensure_ascii=False)).encode("utf-8")
+            ends.append(raw.index(field) + len(field))
+            self.assertLessEqual(ends[-1], 398)
+        self.assertEqual(ends[0], ends[1])
+
+    def test_save_key_order_with_warnings(self):                                                   # (g)
+        (self.d / "install.json").write_text(json.dumps({"codex": {"version": "2.1.0", "rules_src_sha": "0" * 64, "installed_at": "x"}}))
+        self.save({"decisions": [{"text": "a"}, {"text": "b"}], "waiting": ["w1", "w2"]})
+        self.ok(run(self.root, "close", {"ids": "D1", "label": "v1", "note": "첫 묶음"}))
+        (self.root / "a.bin").write_bytes(b"\x00")
+        self.save({"type": "RESULT", "summary": "art", "artifacts": [{"path": "a.bin"}]})
+        (self.root / "a.bin").unlink()
+        (self.root / ".git").write_text("gitdir: /elsewhere\n")                                    # worktree 경고
+        out = self.save({"decisions": [{"text": "c"}], "waiting": ["w2", "w3"]})
+        for k in ("notice", "warning_install", "warning_worktree", "closed_topics", "waiting_dropped", "waiting_added", "decisions_changed",
+                  "artifacts_missing", "closed_groups", "waiting_dropped_n"):
+            self.assertIn(k, out)
+        self.assert_order(out)
+        self.assertEqual(list(out)[:7], self.FRONT[:5] + ["notice", "warning_install"])
+        start = list(out).index("warning_worktree")
+        self.assertEqual(list(out)[start:start + 5], ["warning_worktree", "work", "seq", "verified", "closed_topics"])
+        self.assertEqual(list(out)[-1], "hooks")
+        use(self.root, session="s2")                                                                 # Hook 기록이 없는 세션: warning
+        out = self.save({"type": "CHECKPOINT", "summary": "s2"}, session="s2")
+        self.assertIn("warning", out)
+        self.assert_order(out)
+        events = (self.d / "works/t/events.jsonl").read_text().splitlines()
+        last = json.loads(events[-1])
+        last["core"] = "2.99.0"                                                                      # 새 부 번호 코어가 쓴 사건: warning_core
+        (self.d / "works/t/events.jsonl").write_text("\n".join(events[:-1] + [json.dumps(last, ensure_ascii=False, separators=(",", ":"))]) + "\n")
+        out = self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "s3"}, session="s2"))
+        self.assertIn("warning_core", out)
+        self.assert_order(out)
+        self.assertLess(list(out).index("warning_core"), list(out).index("constraints"))
+        self.ok(run(self.root, "off", extra=["--quote", "꺼"]))
+        out = self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "꺼진 뒤"}, session="s2"))
+        self.assertTrue(out["off"])
+        self.assert_order(out)
+        self.assertLess(list(out).index("off"), list(out).index("warning_core"))
+
+    # --- 주입 크기 안내 ---
+    def ctx(self, tool="claude", env=None, root=None):
+        self.n += 1
+        session = f"h{self.n}"
+        if root is None:
+            use(self.root, session=session, tool=tool)
+        r, out = hook(root or self.root, "hook", session=session, tool=tool, env=env)
+        self.assertEqual(r, 0, out)
+        out = json.loads(out)
+        return out["injectSteps"][0]["systemMessage"]["systemMessage"] if tool == "agy" else out["hookSpecificOutput"]["additionalContext"]
+
+    def base(self, tool="claude"):
+        return self.ctx(tool, self.home(inject_limit="off"))
+
+    def lim(self, tool="claude", **unit):
+        return self.home(inject_limit={tool: dict({"chars": None, "bytes": None}, **unit)})
+
+    def pad(self, n, ch="x", decisions=5):
+        self.save({"decisions": [{"text": f"결정 {i} " + "가" * 20} for i in range(decisions)], "waiting": [ch * n]})
+
+    NEAR = "상한에 가깝다: 사용자에게 결정 닫기·대기 정리를 제안한다"
+
+    def size_line(self, text):
+        lines = [x for x in text.split("\n") if self.NEAR in x]
+        self.assertEqual(len(lines), 1, text)
+        return lines[0]
+
+    def assert_numbers(self, text, line, lim):                                                     # (p) 적힌 숫자 = 최종 글의 크기
+        got = dict((u, (int(a.replace(",", "")), int(b.replace(",", "")))) for a, b, u in re.findall(r"([\d,]+)/([\d,]+)(자|B)", line))
+        want = {"자": len(text), "B": len(text.encode())}
+        self.assertTrue(got, line)
+        self.assertEqual(set(got), set(lim), line)                                                   # 적힌 단위 = 기대한 단위
+        for u, (a, b) in got.items():
+            self.assertEqual((a, b), (want[u], lim[u]), line)
+
+    def test_inject_threshold_below_exact_above(self):                                             # (i) (p)
+        n = 1000
+        self.pad(n)
+        for _ in range(12):
+            full = self.base()
+            if len(full) % 9 == 0:
+                break
+            n += 9 - len(full) % 9
+            self.save({"type": "CHECKPOINT", "summary": f"pad{self.n}", "waiting": ["x" * n]})
+        self.assertEqual(len(full) % 9, 0)
+        exact = len(full) * 10 // 9
+        below = self.ctx(env=self.lim(chars=exact + 1))                                              # 문턱 바로 아래: 안내 없음, 같은 글
+        self.assertEqual(below, full)
+        self.assertNotIn(self.NEAR, below)
+        at = self.ctx(env=self.lim(chars=exact))                                                     # 정확히 90%: 안내
+        line = self.size_line(at)
+        self.assertTrue(line.startswith("[Worklog 크기] 주입 "), line)
+        self.assertEqual(line, f"[Worklog 크기] 주입 {len(at):,}/{exact:,}자. {self.NEAR}")
+        self.assertEqual(at.split("\n")[2], line)                                                   # 머리 두 줄 다음 자리
+        self.assertEqual(at.replace(line + "\n", "", 1), full)                                      # 안내 줄만 더해졌다
+        self.assert_numbers(at, line, {"자": exact})
+        above = self.ctx(env=self.lim(chars=len(full) + 100))                                        # 위(95% 안팎): 안내
+        self.assert_numbers(above, self.size_line(above), {"자": len(full) + 100})
+        self.assertNotIn("[Worklog 생략]", above)
+
+    def test_inject_below_threshold_same_as_2380_core(self):                                       # (i) 2.38.0 코어(master 07c1b45)와 글자 비교
+        old = old_core("07c1b45")
+        if not old:
+            self.skipTest("git show 07c1b45:core/wl.py 불가(2.38.0 코어 커밋이 없는 클론)")
+        self.pad(1000)
+        full = self.base()
+        lim = len(full) * 10 // 9 + 1                                                                # 문턱 바로 아래
+        below = self.ctx(env=self.lim(chars=lim))
+        self.assertEqual(below, full)
+        self.n += 1
+        session = f"h{self.n}"
+        use(self.root, session=session, tool="claude")
+        p = subprocess.run([sys.executable, "-B", str(old), "hook", "--tool", "claude"], input=json.dumps({"cwd": str(self.root), "session_id": session}),
+                           capture_output=True, text=True, env=dict(clean_env(), **self.lim(chars=lim)), cwd=tempfile.gettempdir())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"], below)
+
+    def test_inject_folded_codex_bytes_full_line(self):                                            # 보충: Codex 바이트 단위 접힌 생략 줄 전체
+        self.folded_state(wait="x" * 3000)                                                           # 접은 뒤에도 90% 이상이 되게
+        full = self.base("codex")
+        lim = len(full.encode()) - 100
+        text = self.ctx("codex", self.lim("codex", bytes=lim))
+        lines = [x for x in text.split("\n") if x.startswith("[Worklog 생략]")]
+        self.assertEqual(len(lines), 1, text)
+        size = len(text.encode())
+        self.assertEqual(lines[0], f"[Worklog 생략] 주입 상한(codex {lim:,}B)을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인"
+                                   f" (접은 뒤 {size:,}/{lim:,}B. {self.NEAR})")
+        self.assertLessEqual(size, lim)
+        self.assert_numbers(text, lines[0], {"B": lim})
+        self.assertEqual(text.split("\n")[2], self.wl.CODEX_SHOW_LINE)
+
+    def test_save_result_keeps_unknown_report_keys(self):                                          # 보충: 경고 함수에 새 키가 생겨도 빠지지 않는다
+        tmp = Path(tempfile.mkdtemp())
+        st = self.wl.empty_state()
+        ev = {"id": "E0001", "seq": 1, "changes": {}}
+        args = (tmp, "codex", "s", "t", ev, [], st, st, [], [], [], [])
+        base = {"hooks": {"stop": True}, "warning": "w", "warning_worktree": "x"}
+        with mock.patch.object(self.wl, "hooks_report", return_value=base), mock.patch.object(self.wl, "core_report", return_value={}):
+            plain = self.wl.save_result(*args)
+        with mock.patch.object(self.wl, "hooks_report", return_value=dict(base, zeta=1, alpha=2)), \
+                mock.patch.object(self.wl, "core_report", return_value={"core_new": 3}):
+            out = self.wl.save_result(*args)
+        self.assertEqual(list(out)[-4:], ["core_new", "zeta", "alpha", "hooks"])                     # hooks 바로 앞, 원래 순서
+        self.assertEqual((out["core_new"], out["zeta"], out["alpha"]), (3, 1, 2))
+        self.assertEqual({k: v for k, v in out.items() if k not in ("core_new", "zeta", "alpha")}, plain)  # 나머지 키·값 그대로
+        self.assertEqual([k for k in out if k in plain], list(plain))                               # 나머지 순서 그대로
+
+    def folded_state(self, wait="w"):
+        self.save({"decisions": [{"text": f"결정 {i} " + "가" * 30} for i in range(26)], "waiting": [wait]})  # 26 > KEEP_OPEN 20
+
+    def test_inject_folded_one_line_and_unfolded_line(self):                                       # (j) (p)
+        self.folded_state()
+        full = self.base()
+        lim = len(full) - 100
+        text = self.ctx(env=self.lim(chars=lim))
+        lines = [x for x in text.split("\n") if x.startswith("[Worklog 생략]")]
+        self.assertEqual(len(lines), 1)
+        head = f"[Worklog 생략] 주입 상한(claude {lim:,}자)을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인"
+        self.assertEqual(lines[0], f"{head} (접은 뒤 {len(text):,}/{lim:,}자. {self.NEAR})")      # 기존 줄에 붙인 한 줄
+        self.assertNotIn("[Worklog 크기]", text)
+        self.assert_numbers(text, lines[0], {"자": lim})
+        unfolded = self.ctx(env=self.lim(chars=len(full) + 200))
+        self.assertNotIn("[Worklog 생략]", unfolded)
+        self.assertTrue(self.size_line(unfolded).startswith("[Worklog 크기] 주입 "))
+
+    def test_inject_note_never_folds_more(self):                                                   # (k) 2.39.0: 안내 때문에 더 접지 않는다
+        self.save({"decisions": [{"text": str(i)} for i in range(21)]})                             # 짧은 결정 21개(> KEEP_OPEN 20)
+        n = 9000
+        for _ in range(12):
+            self.save({"type": "CHECKPOINT", "summary": f"pad{self.n}", "waiting": ["x" * n]})
+            full = self.base()
+            if len(full) == 9999:
+                break
+            n += 9999 - len(full)
+        self.assertEqual(len(full), 9999)                                                            # 2.38.0이 9,999자로 전하던 주입
+        text = self.ctx(env=self.home())                                                             # 기본 상한 10,000자 = 본문 + 1
+        self.assertEqual(text, full)                                                                 # 접지 않고(D1 포함) 안내도 넣지 않는다
+        self.assertIn("- D1: 0 [U]", text)
+        self.assertNotIn("[Worklog 생략]", text)
+        self.assertLessEqual(len(text), 10000)
+        text = self.ctx(env=self.lim(chars=len(full) + 200))                                         # 여유가 있으면 접지 않은 채 안내만
+        self.assertIn("- D1: 0 [U]", text)
+        self.assertNotIn("[Worklog 생략]", text)
+        self.assertEqual(self.strip_note(text), full)
+        self.assertTrue(self.size_line(text).startswith("[Worklog 크기] 주입 "))
+
+    def test_inject_steps_exhausted_over_note_only(self):                                          # (l)
+        self.folded_state()
+        text = self.ctx(env=self.lim(chars=500))
+        self.assertIn("생략 후에도 상한 초과(", text)
+        self.assertNotIn(self.NEAR, text)
+        self.assertNotIn("[Worklog 크기]", text)
+        self.assertEqual(sum(1 for x in text.split("\n") if x.startswith("[Worklog 생략]")), 1)       # 초과 안내 하나만
+
+    def test_inject_last_step_note_without_numbers_or_none(self):                                  # (k) 마지막 단계: 접을 것 없음
+        self.pad(1500)
+        full = self.base()
+        numbered = len(f"[Worklog 크기] 주입 {len(full):,}/{len(full):,}자. {self.NEAR}\n")
+        bare = len(f"[Worklog 크기] {self.NEAR}\n")
+        text = self.ctx(env=self.lim(chars=len(full) + bare))                                       # 숫자 있는 안내는 넘고, 숫자 없는 안내는 든다
+        self.assertLess(bare, numbered)
+        self.assertEqual(self.size_line(text), f"[Worklog 크기] {self.NEAR}")
+        self.assertEqual(len(text), len(full) + bare)
+        text = self.ctx(env=self.lim(chars=len(full) + bare - 1))                                   # 어느 안내도 넘는다: 본문은 상한 안이니 안내 없음
+        self.assertEqual(text, full)
+
+    def test_inject_units_and_limit_off(self):                                                     # (m) (p)
+        self.pad(600, ch="가")
+        full = self.base()
+        b = len(full.encode())
+        for env in (self.home(inject_limit="off"), self.home(inject_limit={"claude": "off"}), self.lim(chars=None)):
+            self.assertEqual(self.ctx(env=env), full)                                                # 상한 끔: 안내 없음
+        text = self.ctx(env=self.lim(bytes=b + 300))                                                 # 바이트만
+        line = self.size_line(text)
+        self.assertRegex(line, r"^\[Worklog 크기\] 주입 [\d,]+/[\d,]+B\. ")
+        self.assert_numbers(text, line, {"B": b + 300})
+        text = self.ctx(env=self.lim(chars=len(full) * 3, bytes=b + 300))                            # 한글: 바이트만 먼저 닿는다
+        line = self.size_line(text)
+        self.assertNotIn("자", line.split(".")[0])
+        self.assert_numbers(text, line, {"B": b + 300})
+        text = self.ctx(env=self.lim(chars=len(full) + 150, bytes=b + 300))                          # 둘 다
+        line = self.size_line(text)
+        self.assertRegex(line, r"^\[Worklog 크기\] 주입 [\d,]+/[\d,]+자 · [\d,]+/[\d,]+B\. ")
+        self.assert_numbers(text, line, {"자": len(full) + 150, "B": b + 300})
+        self.assertEqual(self.wl.near_units("x" * 90, {"chars": 100, "bytes": None}), ["chars"])     # 90% 포함
+        self.assertEqual(self.wl.near_units("x" * 89, {"chars": 100, "bytes": None}), [])
+        self.assertEqual(self.wl.near_units("가" * 30, {"chars": 100, "bytes": 100}), ["bytes"])
+        self.assertEqual(self.wl.near_units("x", None), [])
+
+    def test_inject_four_tools(self):                                                              # (n)
+        self.pad(1500)
+        for tool in ("claude", "codex", "agy", "pi"):
+            full = self.base(tool)
+            text = self.ctx(tool, self.lim(tool, chars=len(full) + 150))
+            line = self.size_line(text)
+            lines = text.split("\n")
+            if tool == "codex":
+                self.assertEqual(lines[2], self.wl.CODEX_SHOW_LINE)                                  # Codex 전용 줄은 머리 끝 그대로
+                self.assertEqual(lines[3], line)
+            else:
+                self.assertEqual(lines[2], line)
+            self.assertEqual("\n".join(lines[:lines.index(line)] + lines[lines.index(line) + 1:]), full)  # 안내 줄만 더해졌다
+            self.assert_numbers(text, line, {"자": len(full) + 150})
+
+    def test_inject_no_note_off_not_connected_unavailable(self):                                   # (o) 보충 C: 문턱 이상이고 안내가 들어갈 여유가 있는 상한
+        def check(text, root):
+            lim = len(text) * 10 // 9                                                                # 정확히 90% 안팎, 여유 = 글의 1/9
+            self.assertGreaterEqual(lim - len(text), 80)                                             # 숫자 있는 안내가 들어갈 자리가 있다
+            self.assertEqual(self.ctx(env=self.lim(chars=lim), root=root), text)
+        long = Path(tempfile.mkdtemp()).resolve()
+        for i in range(7):
+            long = long / (chr(97 + i) * 100)                                                        # 긴 경로: 머리·본문의 root가 길어진다
+        long.mkdir(parents=True)
+        self.ok(run(self.root, "off", extra=["--quote", "꺼", "--reason", "점검 " * 300]))
+        off = self.ctx(env=self.home(inject_limit="off"), root=self.root)
+        self.assertIn("| OFF |", off)
+        check(off, self.root)
+        nc = self.ctx(env=self.home(inject_limit="off"), root=long)
+        self.assertIn("NOT_CONNECTED", nc)
+        check(nc, long)
+        v1 = long / "v1"
+        (v1 / ".worklog").mkdir(parents=True)
+        (v1 / ".worklog/events.jsonl").write_text("")
+        un = self.ctx(env=self.home(inject_limit="off"), root=v1)
+        self.assertIn("| UNAVAILABLE |", un)
+        check(un, v1)
+
+    def unseen_case(self):
+        """A ledger with 4 events the session has not seen; returns (session, seen(root), restore(), n_events, probe, twin):
+        probe = the injection with the limit off (its read mark undone by restore), twin = a copy for the 2.38.0 core."""
+        self.save({"decisions": [{"text": "a"}], "waiting": ["x" * 3000]})
+        session = "seen1"
+        use(self.root, session=session, tool="claude")
+        seen = lambda root: json.loads(session_file(root, f"claude_{session}").read_text())["last_seen"]["t"]
+        for i in range(4):
+            self.save({"type": "CHECKPOINT", "summary": f"못 본 사건 {i} " + "나" * 70})
+        twin = Path(tempfile.mkdtemp()).resolve() / "twin"
+        shutil.copytree(self.root, twin)                                                             # 같은 원장·세션 파일(2.38.0 코어용)
+        pristine = twin.parent / "sessions"
+        shutil.copytree(self.root / ".worklog/sessions", pristine)                                    # 주입 전 세션 파일(되돌리기용)
+
+        def restore():
+            shutil.rmtree(self.root / ".worklog/sessions")
+            shutil.copytree(pristine, self.root / ".worklog/sessions")
+        n_events = len((self.d / "works/t/events.jsonl").read_text().splitlines())
+        r, out = hook(self.root, "hook", session=session, tool="claude", env=self.home(inject_limit="off"))
+        probe = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        restore()
+        return session, seen, restore, n_events, probe, twin
+
+    def test_inject_unseen_read_mark_as_2380(self):                                                # 보충 ④: 안내가 붙어도 읽음 처리·단계는 그대로
+        session, seen, restore, n_events, probe, twin = self.unseen_case()
+        before = seen(self.root)
+        self.assertLess(before, n_events)                                                            # 주입 전: 못 본 사건이 있다
+        lim = len(probe) + 200
+        r, out = hook(self.root, "hook", session=session, tool="claude", env=self.lim(chars=lim))
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("## 이 세션이 아직 못 본 사건", text)                                         # 접지 않았다(못 본 사건 절이 남음)
+        self.assertNotIn("[Worklog 생략]", text)
+        self.size_line(text)                                                                         # 안내는 붙었다
+        self.assertEqual(self.strip_note(text), probe)
+        self.assertEqual(seen(self.root), n_events)                                                  # 0단계: 주입 뒤 사건 수까지 읽음
+        restore()
+        tight = len(probe) - 300                                                                     # 본문이 넘어 4단계까지: 못 본 사건은 읽지 않음
+        r, out = hook(self.root, "hook", session=session, tool="claude", env=self.lim(chars=tight))
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("## 이 세션이 아직 못 본 사건", text)
+        self.assertEqual(seen(self.root), before)
+
+    def test_inject_unseen_read_mark_same_as_2380_core(self):                                      # 보충 ④: 2.38.0 코어(07c1b45)와 직접 대조
+        old = old_core("07c1b45")
+        if not old:
+            self.skipTest("git show 07c1b45:core/wl.py 불가(2.38.0 코어 커밋이 없는 클론)")
+        session, seen, restore, n_events, probe, twin = self.unseen_case()
+        for lim in (len(probe) + 200, len(probe) - 300):                                              # 0단계(안내 붙음)·4단계
+            restore()
+            shutil.rmtree(twin / ".worklog/sessions")
+            shutil.copytree(self.root / ".worklog/sessions", twin / ".worklog/sessions")
+            r, out = hook(self.root, "hook", session=session, tool="claude", env=self.lim(chars=lim))
+            new = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+            p = subprocess.run([sys.executable, "-B", str(old), "hook", "--tool", "claude"], input=json.dumps({"cwd": str(twin), "session_id": session}),
+                               capture_output=True, text=True, env=dict(clean_env(), **self.lim(chars=lim)), cwd=tempfile.gettempdir())
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"].replace(str(twin), str(self.root)),
+                             self.strip_note(new), lim)
+            self.assertEqual(seen(twin), seen(self.root), lim)                                       # 같은 읽음 처리
+
+    def test_strip_note_keeps_body_lines(self):                                                    # 보충 N3: 본문의 같은 접두 줄은 지우지 않는다
+        (self.d / "project.md").write_text("[Worklog 크기] 사용자가 적은 줄\n" + "z" * 2000 + "\n")
+        self.pad(1500)
+        full = self.base()
+        self.assertIn("\n[Worklog 크기] 사용자가 적은 줄\n", full)
+        self.assertEqual(self.strip_note(full), full)                                                # 안내가 없으면 그대로
+        text = self.ctx(env=self.lim(chars=len(full) + 200))
+        self.assertEqual(text.count("[Worklog 크기] "), 2)                                           # 안내 줄 + 본문의 줄
+        self.assertEqual(self.strip_note(text), full)
+        self.assertIn("\n[Worklog 크기] 사용자가 적은 줄\n", self.strip_note(text))
+
+    def hand_edit_waiting(self, value):
+        self.save({"waiting": ["w"]})
+        path = self.d / "works/t/events.jsonl"
+        lines = path.read_text().splitlines()
+        last = json.loads(lines[-1])
+        last["changes"]["waiting"] = value
+        path.write_text("\n".join(lines[:-1] + [json.dumps(last, separators=(",", ":"))]) + "\n")  # ensure_ascii: \ud800 그대로 여섯 글자
+        return path, len(lines)
+
+    def test_save_result_unpaired_surrogate_utf8(self):                                            # 보충 N1
+        for value in ([{"label": "\ud800"}], [{"label": "\udc80"}]):
+            self.setUp()
+            path, n = self.hand_edit_waiting(value)
+            self.assertIn("\\ud", path.read_text().splitlines()[-1])
+            env = dict(clean_env(), WL_TOOL="codex", WL_SESSION_ID="s1")
+            p = subprocess.run([sys.executable, "-B", str(WL), "save", "--root", str(self.root)], capture_output=True, env=env,
+                               input=json.dumps({"type": "RESULT", "summary": "repair", "waiting": ["ok"]}).encode())
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout.decode("utf-8", errors="strict"))                              # 엄격한 UTF-8
+            self.assertEqual((out["ok"], out["waiting_added"]), (True, ["ok"]))
+            self.assertEqual(out["waiting_dropped"], value)
+            self.assertEqual(len(path.read_text().splitlines()), n + 1)
+        self.setUp()
+        path, n = self.hand_edit_waiting([{"label": "한글😀"}])                                        # 대조군: 정상 글자는 이스케이프 없이
+        env = dict(clean_env(), WL_TOOL="codex", WL_SESSION_ID="s1")
+        p = subprocess.run([sys.executable, "-B", str(WL), "save", "--root", str(self.root)], capture_output=True, env=env,
+                           input=json.dumps({"type": "RESULT", "summary": "repair", "waiting": ["ok"]}).encode())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        raw = p.stdout.decode("utf-8", errors="strict")
+        self.assertIn('"label": "한글😀"', raw)
+        self.assertNotIn("\\u", raw)
+        self.assertEqual(json.loads(raw)["waiting_added"], ["ok"])
+
+    # --- 안내를 뺀 글 = 접기 규칙만 적용한 글 ((가)(나)) ---
+    NOTE_TAIL = re.compile(r" \((?:접은 뒤 [^()]*\. )?상한에 가깝다: 사용자에게 결정 닫기·대기 정리를 제안한다\)$")
+
+    def strip_note(self, text):
+        """The text without the size line: only where it is written — the one line right after the head lines (before the
+        body, which starts with a "## " line or the path alias line) or the tail of the [Worklog 생략] line there."""
+        lines = text.split("\n")
+        for i, x in enumerate(lines):
+            if i >= 2 and (x.startswith("## ") or x.startswith("경로 별칭(")):
+                break                                                                                # 본문: 그 안의 같은 접두는 건드리지 않는다
+            if i >= 2 and x.startswith("[Worklog 크기] "):
+                return "\n".join(lines[:i] + lines[i + 1:])
+            if i >= 2 and x.startswith("[Worklog 생략]"):
+                lines[i] = self.NOTE_TAIL.sub("", x)
+                return "\n".join(lines)
+        return text
+
+    def fold_only_core(self):
+        """This core with NEAR_RATIO never reached: the folding rules alone (a copy in its own core/ folder, as old_core)."""
+        src = WL.read_text(encoding="utf-8")
+        self.assertEqual(src.count("NEAR_RATIO = (9, 10)"), 1)
+        dest = Path(tempfile.mkdtemp()) / "core"
+        dest.mkdir()
+        (dest / "wl.py").write_text(src.replace("NEAR_RATIO = (9, 10)", "NEAR_RATIO = (2, 1)"), encoding="utf-8")
+        return dest / "wl.py"
+
+    def sweep(self, ref, unit, tool="claude"):
+        session = f"sw{self.n}"
+        self.n += 1
+        use(self.root, session=session, tool=tool)
+        def get(core, lim):
+            env = dict(clean_env(), **self.lim(tool, **{unit: lim}))
+            p = subprocess.run([sys.executable, "-B", str(core), "hook", "--tool", tool], input=json.dumps({"cwd": str(self.root), "session_id": session}),
+                               capture_output=True, text=True, env=env, cwd=tempfile.gettempdir())
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        full = get(WL, 10 ** 7)
+        size = (lambda t: len(t)) if unit == "chars" else (lambda t: len(t.encode()))
+        notes = 0
+        for lim in range(size(full) - 5, size(full) + (81 if unit == "chars" else 201)):              # 바이트: 안내 줄(한글)이 80B보다 길다
+            new, old = get(WL, lim), get(ref, lim)
+            self.assertEqual(self.strip_note(new), old, lim)                                         # (가) 안내를 빼면 같은 글
+            if size(old) <= lim:
+                self.assertLessEqual(size(new), lim, lim)                                            # (나) 들던 주입은 그대로 든다
+            notes += new != old
+        self.assertGreater(notes, 0, (unit, size(full)))                                             # 훑는 동안 안내가 실제로 붙었다
+
+    def sweep_ledgers(self, ref):
+        self.pad(3000)                                                                               # 접히지 않는 원장
+        self.sweep(ref, "chars")
+        self.folded_state(wait="y" * 3000)                                                          # 접히는 원장(결정 31개)
+        self.sweep(ref, "chars")
+        self.save({"type": "CHECKPOINT", "summary": "한글", "waiting": ["가" * 1500]})               # 바이트 단위
+        self.sweep(ref, "bytes")
+
+    def test_inject_sweep_note_removed_equals_fold_rules(self):                                    # 보충 A②
+        self.sweep_ledgers(self.fold_only_core())
+
+    def test_inject_sweep_note_removed_equals_2380_core(self):                                     # 보충 A③
+        old = old_core("07c1b45")
+        if not old:
+            self.skipTest("git show 07c1b45:core/wl.py 불가(2.38.0 코어 커밋이 없는 클론)")
+        self.sweep_ledgers(old)
+
+    def test_save_result_survives_null_waiting(self):                                              # 보충 B
+        self.save({"waiting": ["w"]})
+        path = self.d / "works/t/events.jsonl"
+        lines = path.read_text().splitlines()
+        last = json.loads(lines[-1])
+        last["changes"]["waiting"] = None                                                            # 손으로 고친 원장: null
+        path.write_text("\n".join(lines[:-1] + [json.dumps(last, ensure_ascii=False, separators=(",", ":"))]) + "\n")
+        r, raw = run(self.root, "save", {"type": "RESULT", "summary": "repair", "waiting": ["ok"]})
+        self.assertEqual(r, 0, raw)
+        out = json.loads(raw)
+        self.assertEqual((out["ok"], out["waiting_added"], out["waiting_count"]), (True, ["ok"], 1))
+        self.assertFalse({"waiting_dropped", "waiting_dropped_n"} & set(out))
+        self.assertEqual(len(path.read_text().splitlines()), len(lines) + 1)
+        self.assertEqual(self.state()["waiting"], ["ok"])
+        self.assertEqual(self.state()["seq"], len(lines) + 1)
+
+    def test_inject_no_note_on_duplicate_and_agy_repeat(self):                                     # 보충 3②
+        self.pad(1500)
+        full = self.base()
+        env = self.lim(chars=len(full) + 150)
+        use(self.root, session="dup", tool="claude")
+        r, first = hook(self.root, "hook", session="dup", tool="claude", env=env, source="startup")
+        self.assertIn(self.NEAR, json.loads(first)["hookSpecificOutput"]["additionalContext"])        # 첫 번째는 안내
+        r, second = hook(self.root, "hook", session="dup", tool="claude", env=env, source="startup")
+        self.assertEqual((r, second), (0, ""))                                                       # 중복 SessionStart: 아무것도 내지 않는다
+        full_agy = self.base("agy")
+        env = self.lim("agy", chars=len(full_agy) + 150)
+        use(self.root, session="ag", tool="agy")
+        r, first = hook(self.root, "hook", session="ag", tool="agy", env=env)
+        self.assertIn(self.NEAR, json.loads(first)["injectSteps"][0]["systemMessage"]["systemMessage"])
+        r, second = hook(self.root, "hook", session="ag", tool="agy", env=env)
+        self.assertEqual(r, 0)
+        self.assertNotIn(self.NEAR, second)
+        self.assertNotIn("injectSteps", second)                                                      # agy 반복 SessionStart: 빈 응답
+
+    def test_inject_folded_last_step_exceptions(self):                                             # 보충 3③
+        self.folded_state(wait="x" * 3000)
+        full = self.base()
+        lim0 = len(full) - 100
+        t0 = self.ctx(env=self.lim(chars=lim0))
+        line0 = next(x for x in t0.split("\n") if x.startswith("[Worklog 생략]"))
+        suffix0 = line0[line0.index(" (접은 뒤 "):]
+        base0 = len(t0) - len(suffix0)                                                               # 안내 없는 접힌 글의 길이(상한 숫자 자리수가 같은 범위)
+        omit = lambda lim: f"[Worklog 생략] 주입 상한(claude {lim:,}자)을 넘어 오래된 열린 결정 6건(최근 20건만 남김) 생략 → show로 확인"
+        bare = f" ({self.NEAR})"
+        lim = base0 + len(bare)                                                                      # 숫자 있는 안내는 넘고 숫자 없는 안내는 든다
+        self.assertEqual(len(f"{lim:,}"), len(f"{lim0:,}"))
+        text = self.ctx(env=self.lim(chars=lim))
+        self.assertEqual(next(x for x in text.split("\n") if x.startswith("[Worklog 생략]")), omit(lim) + bare)
+        self.assertEqual(len(text), lim)
+        text = self.ctx(env=self.lim(chars=lim - 1))                                                 # 숫자 없는 안내도 넘는다: 안내 없음
+        self.assertEqual(next(x for x in text.split("\n") if x.startswith("[Worklog 생략]")), omit(lim - 1))
+        self.assertNotIn(self.NEAR, text)
+        self.assertNotIn("상한 초과", text)
+        self.assertLessEqual(len(text), lim - 1)
+        text = self.ctx(env=self.lim(chars=base0 - 1))                                               # 본문 자체가 넘는다: 초과 안내 하나만
+        self.assertIn("생략 후에도 상한 초과(", text)
+        self.assertNotIn(self.NEAR, text)
+        self.assertEqual(sum(1 for x in text.split("\n") if x.startswith("[Worklog 생략]")), 1)
+
+    def test_multiset_diff_non_string_items(self):                                                 # 보충 4
+        md = self.wl.multiset_diff
+        self.assertEqual(md(["a", {"k": 1}, ["x"], "a"], ["a", {"k": 1}]), ([["x"], "a"], []))
+        self.assertEqual(md([{"k": 1, "j": 2}], [{"j": 2, "k": 1}]), ([], []))                      # 같은 객체는 짝지어진다
+        self.assertEqual(md(["{\"k\": 1}"], [{"k": 1}]), (["{\"k\": 1}"], [{"k": 1}]))              # 글자와 객체는 다르다
+        self.assertEqual(md(["A", "A", "B"], ["A", "B"]), (["A"], []))                               # 문자열만: 전과 같다
+        self.save({"waiting": ["w"]})
+        path = self.d / "works/t/events.jsonl"
+        lines = path.read_text().splitlines()
+        last = json.loads(lines[-1])
+        last["changes"]["waiting"] = ["w", {"손": "고침"}]                                            # 손으로 고친 원장
+        path.write_text("\n".join(lines[:-1] + [json.dumps(last, ensure_ascii=False, separators=(",", ":"))]) + "\n")
+        out = self.save({"waiting": ["w2"]})
+        self.assertEqual((out["waiting_dropped"], out["waiting_added"], out["waiting_dropped_n"]), (["w", {"손": "고침"}], ["w2"], 2))
+
+
+class Release2390AgyNoteTest(Base):
+    """2.39.0 (agy): a resumed agy conversation gets no SessionStart, so the PreInvocation that starts a turn carries the size
+    line of the SessionStart injection (injectSteps, one line) once per conversation and current work (session size_noted)."""
+    NEAR = Release2390Test.NEAR
+    save, home, lim, pad, folded_state = (Release2390Test.save, Release2390Test.home, Release2390Test.lim, Release2390Test.pad,
+                                          Release2390Test.folded_state)
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.d = self.root / ".worklog"
+        self.ok(new_work(self.root, "t"))
+        self.n = 0
+
+    def call(self, cmd, tool="agy", session="c1", env=None, core=WL, root=None, **event):
+        """A hook as the tool runs it (agy: hooks.json payload) with any core; (exit code, stdout)."""
+        root = root or self.root
+        base = ({"conversationId": session, "workspacePaths": [str(root)], "modelName": "x"} if tool == "agy"
+                else {"cwd": str(root), "session_id": session})
+        p = subprocess.run([sys.executable, "-B", str(core), cmd, "--tool", tool], input=json.dumps(dict(base, **event)),
+                           capture_output=True, text=True, env=dict(clean_env(), **(env or {})), cwd=tempfile.gettempdir())
+        return p.returncode, p.stdout
+
+    def turn(self, env, session="c1", inv=0, steps=1, **kw):
+        r, out = self.call("turn-start", session=session, env=env, invocationNum=inv, initialNumSteps=steps, **kw)
+        self.assertEqual(r, 0, out)
+        return json.loads(out)
+
+    def note(self, out):
+        self.assertEqual(list(out), ["injectSteps"], out)
+        self.assertEqual(len(out["injectSteps"]), 1, out)
+        text = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertTrue(text.endswith("\n") and text.count("\n") == 1, repr(text))                    # 한 줄, 끝 줄바꿈 하나
+        return text[:-1]
+
+    def end_turn(self, session="c1"):
+        self.ok(run(self.root, "skip", session=session, tool="agy", extra=["읽기"]))
+        self.assertEqual(self.call("stop-hook", session=session, terminationReason="NO_TOOL_CALL")[1].strip(), "{}")
+
+    def sess(self, session="c1", tool="agy"):
+        return json.loads(session_file(self.root, f"{tool}_{session}").read_text())
+
+    def injection_text(self, env, session="c1"):
+        r, out = self.call("hook", session=session, env=env)
+        self.assertEqual(r, 0, out)
+        return json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    def probe(self, env, wid="t"):
+        """The agy injection for a fresh session that used the work."""
+        self.n += 1
+        session = f"f{self.n}"
+        use(self.root, wid, session=session, tool="agy")
+        return self.injection_text(env, session)
+
+    def full(self, wid="t"):
+        """The agy injection with the limit off (the size the limits are set from)."""
+        return self.probe(self.home(inject_limit="off"), wid)
+
+    def near_case(self):
+        self.pad(1500)
+        env = self.lim("agy", chars=len(self.full()) + 150)
+        use(self.root, session="c1", tool="agy")
+        return env
+
+    def test_agy_turn_note_unfolded_same_as_injection_line(self):                                  # (a)
+        env = self.near_case()
+        line = self.note(self.turn(env))
+        self.assertEqual(self.sess()["size_noted"], ["t"])
+        self.assertEqual(self.sess()["turn"], 1)
+        text = self.injection_text(env)                                                              # 같은 세션의 SessionStart 주입
+        want = [x for x in text.split("\n") if x.startswith("[Worklog 크기]")]
+        self.assertEqual([line], want)
+        self.assertRegex(line, r"^\[Worklog 크기\] 주입 [\d,]+/[\d,]+자\. " + re.escape(self.NEAR) + "$")
+
+    def test_agy_turn_note_folded(self):                                                           # (b)
+        self.folded_state(wait="x" * 3000)
+        lim = len(self.full()) - 100
+        env = self.lim("agy", chars=lim)
+        use(self.root, session="c1", tool="agy")
+        line = self.note(self.turn(env))
+        text = self.injection_text(env)
+        omitted = [x for x in text.split("\n") if x.startswith("[Worklog 생략]")]
+        self.assertEqual(len(omitted), 1, text)
+        m = re.fullmatch(r"\[Worklog 생략\] .* 생략 → show로 확인 \((접은 뒤 [\d,]+/[\d,]+자\. .*)\)", omitted[0])
+        self.assertTrue(m, omitted[0])
+        self.assertEqual(line, "[Worklog 크기] " + m.group(1))
+        self.assertEqual(line, f"[Worklog 크기] 접은 뒤 {len(text):,}/{lim:,}자. {self.NEAR}")
+        self.assertNotIn("[Worklog 생략]", line)
+
+    def test_agy_turn_note_once_per_conversation(self):                                            # (c)
+        env = self.near_case()
+        self.note(self.turn(env))
+        for turn in (3, 5):                                                                          # Stop과 턴 시작이 하나씩 올린다
+            self.end_turn()
+            self.assertEqual(self.turn(env), {})
+            self.assertEqual((self.sess()["turn"], self.sess()["size_noted"]), (turn, ["t"]))
+
+    def test_agy_turn_note_duplicate_and_later_preinvocations(self):                               # (d)
+        env = self.near_case()
+        self.note(self.turn(env, inv=0, steps=1))
+        self.assertEqual(self.turn(env, inv=0, steps=1), {})                                         # 이중 등록으로 다시 온 같은 호출
+        self.assertEqual(self.turn(env, inv=1, steps=3), {})                                         # 같은 턴의 뒤 모델 호출
+        self.assertEqual(self.turn(env, inv=1, steps=3), {})
+        s = self.sess()
+        self.assertEqual((s["turn"], s["in_turn"], s["agy_pre"]), (1, True, "1/3"))
+        # 안내가 나가기 전 턴: 같은 턴의 뒤 호출은 문턱을 넘어도 내지 않는다(턴을 올리는 호출에서만)
+        use(self.root, session="c2", tool="agy")
+        self.assertEqual(self.turn(self.home(inject_limit="off"), session="c2"), {})
+        self.assertEqual(self.turn(env, session="c2", inv=1, steps=3), {})
+        self.assertNotIn("size_noted", self.sess("c2"))
+
+    def test_agy_turn_no_note_cases_session_as_before(self):                                       # (e)
+        old = old_core("9d43676")
+        if not old:
+            self.skipTest("git show 9d43676:core/wl.py 불가")
+        self.pad(1500)
+        full = self.full()
+        use(self.root, session="c1", tool="agy")
+        cases = {"문턱 바로 아래": self.lim("agy", chars=len(full) * 10 // 9 + 2), "상한 끔(전체)": self.home(inject_limit="off"),
+                 "상한 끔(agy)": self.home(inject_limit={"agy": "off"}), "초과 안내": self.lim("agy", chars=500)}
+        self.assertGreater((len(full) * 10 // 9 + 2) * 9, len(full) * 10)                           # 문턱 아래임을 확인
+        self.assertIn("상한 초과(", self.probe(cases["초과 안내"]))
+        for name, env in cases.items():
+            self.assertEqual(self.same_as_old(old, "agy", "c1", env), {}, name)
+        use(self.root, session="c3", tool="codex")                                                   # 현재 작업 없음(c9는 use 안 함)
+        self.assertEqual(self.same_as_old(old, "agy", "c9", self.lim("agy", chars=len(full) + 150)), {}, "현재 작업 없음")
+        self.ok(run(self.root, "off", extra=["--quote", "꺼"]))
+        before = session_file(self.root, "agy_c1").read_bytes()
+        self.assertEqual(self.turn(self.lim("agy", chars=len(full) + 150)), {})                     # OFF: 세션 파일 그대로
+        self.assertEqual(session_file(self.root, "agy_c1").read_bytes(), before)
+        nc = Path(tempfile.mkdtemp()).resolve()
+        r, out = self.call("turn-start", root=nc, env=self.lim("agy", chars=10), invocationNum=0)  # 연결 안 된 폴더
+        self.assertEqual((r, json.loads(out)), (0, {}))
+        self.assertFalse((nc / ".worklog").exists())
+
+    def norm(self, s):
+        s = dict(s, hooks_seen={k: "T" for k in s["hooks_seen"]})
+        s["hook_keys"] = {k: v.rpartition("@")[0] if "@" in v else v for k, v in s["hook_keys"].items()}
+        return s
+
+    def same_as_old(self, old, tool, session, env, cmd="turn-start", **event):
+        """Runs cmd with this core, then (session files restored) with the 9d43676 core: same stdout, same session files
+        (times aside). Returns the parsed output (agy) or the raw stdout."""
+        sess = self.d / "sessions"
+        snap = Path(tempfile.mkdtemp()) / "s"
+        shutil.copytree(sess, snap)
+        event = event or ({"invocationNum": 0, "initialNumSteps": 1} if tool == "agy" else {})
+        outs, files = [], []
+        for core in (WL, old):
+            shutil.rmtree(sess)
+            shutil.copytree(snap, sess)
+            r, out = self.call(cmd, tool=tool, session=session, env=env, core=core, **event)
+            self.assertEqual(r, 0, out)
+            outs.append(out.replace(str(Path(core).resolve()), "<core>"))                         # Stop 안내문의 skip 명령 경로
+            files.append({p.name: {k: v for k, v in self.norm(json.loads(p.read_text())).items() if k != "agy_recent"}
+                          for p in sorted(sess.glob("*.json"))})                                     # agy_recent: 2.39.0의 agy 새 키
+        self.assertEqual(outs[0], outs[1], (tool, session))
+        self.assertEqual(files[0], files[1], (tool, session))
+        return json.loads(outs[0]) if tool == "agy" and cmd == "turn-start" else outs[0]
+
+    def test_agy_turn_note_again_after_work_change(self):                                          # (f)
+        self.ok(new_work(self.root, "u", session="s2"))
+        for session in ("s1", "s2"):
+            self.save({"decisions": [{"text": f"결정 {i} " + "가" * 20} for i in range(5)], "waiting": ["x" * 1500]}, session=session)
+        sizes = [len(self.full(wid)) for wid in ("t", "u")]
+        lim = max(sizes) + 150
+        self.assertTrue(all(x * 10 >= lim * 9 for x in sizes), (sizes, lim))
+        env = self.lim("agy", chars=lim)
+        use(self.root, "t", session="c1", tool="agy")
+        self.note(self.turn(env))
+        self.end_turn()
+        self.assertEqual(self.turn(env), {})
+        use(self.root, "u", session="c1", tool="agy")                                                # 다른 작업으로 바꿈
+        self.end_turn()
+        self.note(self.turn(env))
+        self.assertEqual(self.sess()["size_noted"], ["t", "u"])
+        self.end_turn()
+        self.assertEqual(self.turn(env), {})
+        use(self.root, "t", session="c1", tool="agy")                                                # 다시 t: 이 대화에서 이미 안내했다
+        self.end_turn()
+        self.assertEqual(self.turn(env), {})
+        self.assertEqual(self.sess()["size_noted"], ["t", "u"])
+
+    def test_agy_turn_note_reads_only(self):                                                       # (g)
+        self.pad(1500)
+        env0 = self.home()
+        use(self.root, session="c1", tool="agy")
+        (self.root / "a.bin").write_bytes(b"\x00")
+        self.ok(run(self.root, "save", {"type": "RESULT", "summary": "art", "artifacts": [{"path": "a.bin"}]}, session="c1", tool="agy"))
+        self.call("hook", session="c1", env=self.home(inject_limit="off"))                          # 대화 시작의 SessionStart(턴 0)
+        (self.root / "a.bin").unlink()                                                               # 그 뒤 없어진 이 세션의 산출물
+        run(self.root, "show")                                                                       # s1이 c1의 사건을 읽은 뒤 저장한다
+        for i in range(3):
+            self.save({"type": "CHECKPOINT", "summary": f"못 본 사건 {i}"})                           # 다른 세션의 사건: 못 본 사건 절
+        self.ok(run(self.root, "save", {"type": "CHECKPOINT", "summary": "그 뒤 사건"}))
+        h = Path(env0["WL_HOME"])
+        cache = {"checked_at": self.wl_now(), "latest": "9.9.9"}                                     # 갱신 알림 줄(캐시만)
+        (h / "update.json").write_text(json.dumps(cache))
+        (h / "config.json").write_text(json.dumps(dict(json.loads((h / "config.json").read_text()), update="notify")))
+        sess, snap = self.d / "sessions", Path(tempfile.mkdtemp()) / "s"
+        shutil.copytree(sess, snap)
+        session_file(self.root, "agy_c1").write_text(json.dumps(dict(self.sess(), turn=1)))          # 턴 0의 두 번째 SessionStart로 보지 않게
+        size = len(self.injection_text(dict(env0, WL_HOME=str(self.home(inject_limit="off")["WL_HOME"]))))  # 갱신 줄 없는 크기
+        shutil.rmtree(sess)
+        shutil.copytree(snap, sess)                                                                  # 잰 SessionStart의 읽음 처리를 되돌린다
+        line_len = len(self.wl_line_guess())
+        (h / "config.json").write_text(json.dumps({"update": "notify", "inject_limit": {"agy": {"chars": size + line_len + 150, "bytes": None}}}))
+        before = self.sess()
+        line = self.note(self.turn(env0))
+        after = self.sess()
+        self.assertEqual(after["last_seen"], before["last_seen"])
+        self.assertEqual(after["hooks_seen"]["SessionStart"], before["hooks_seen"]["SessionStart"])
+        self.assertEqual((before["missing_noted"], after["missing_noted"]), ([], []))              # 산출물 없음 안내를 적지 않았다
+        self.assertEqual(json.loads((h / "update.json").read_text()), cache)                         # 갱신 확인을 띄우지 않았다
+        text = self.injection_text(env0)                                                             # 이제 SessionStart가 온다면
+        self.assertIn("[Worklog 갱신 안내] v9.9.9", text)
+        self.assertIn("못 본 사건", text)
+        self.assertIn("[Worklog 산출물 없음]", text)
+        self.assertEqual([x for x in text.split("\n") if x.startswith("[Worklog 크기]")], [line])     # 같은 글·같은 숫자
+
+    def wl_line_guess(self):
+        """The update line the cache above gives (its length goes into the limit)."""
+        wl = load_wl()
+        return wl.core_update_line({"latest": "9.9.9"})
+
+    def wl_now(self):
+        return load_wl().now()
+
+    def test_other_tools_turn_start_as_before(self):                                               # (h)
+        old = old_core("9d43676")
+        if not old:
+            self.skipTest("git show 9d43676:core/wl.py 불가")
+        self.pad(1500)
+        full = self.full()
+        for tool in ("claude", "codex", "pi"):
+            use(self.root, session="k1", tool=tool)
+            env = self.lim(tool, chars=len(full) + 150)
+            for event in ({}, {"prompt_id": "p1"}, {"prompt_id": "p1"}):                             # 같은 프롬프트 두 번 포함
+                out = self.same_as_old(old, tool, "k1", env, **event)
+                self.assertEqual(out, "")
+                self.call("turn-start", tool=tool, session="k1", env=env, **event)                   # 다음 비교의 상태로 진행
+            self.assertNotIn("size_noted", self.sess("k1", tool))
+
+    def test_agy_turn_note_old_session_file(self):                                                 # (i)
+        env = self.near_case()
+        path = session_file(self.root, "agy_c1")
+        s = json.loads(path.read_text())
+        path.write_text(json.dumps({"current_work": "t", "last_seen": s["last_seen"], "hooks_seen": {}, "turn": 0}))  # 옛 세션 파일
+        self.note(self.turn(env))
+        self.assertEqual((self.sess()["turn"], self.sess()["size_noted"]), (1, ["t"]))
+        for bad in (5, {"t": 1}, [3, None]):                                                         # 이상한 값: 안내한 것 없음으로 읽는다
+            path.write_text(json.dumps(dict(self.sess(), size_noted=bad, turn=0, in_turn=False, agy_pre=None)))
+            self.note(self.turn(env))
+            self.assertEqual(self.sess()["size_noted"], ["t"], bad)
+        path.write_text(json.dumps(dict(self.sess(), size_noted="t", turn=0, in_turn=False, agy_pre=None)))  # 앞 판이 쓴 문자열
+        self.assertEqual(self.turn(env), {})                                                         # 한 항목 목록으로 읽어 다시 내지 않는다
+        path.write_text(json.dumps(dict(self.sess(), size_noted="u", turn=0, in_turn=False, agy_pre=None)))
+        self.note(self.turn(env))
+        self.assertEqual(self.sess()["size_noted"], ["u", "t"])
+        path.write_text(json.dumps(dict(self.sess(), size_noted=["t", "t"], turn=0, in_turn=False, agy_pre=None)))
+        self.assertEqual(self.turn(env), {})
+
+    def test_agy_turn_note_failure_counts_turn(self):                                              # (j)
+        env = self.near_case()
+        path = self.d / "works/t/events.jsonl"
+        good = path.read_bytes()
+        path.write_bytes(good + b"{not json}\n")                                                    # 원장 읽기 오류
+        r, out = self.call("turn-start", env=env, invocationNum=0, initialNumSteps=1)
+        self.assertEqual((r, out.strip()), (0, "{}"))
+        self.assertEqual(self.sess()["turn"], 1)
+        self.assertNotIn("size_noted", self.sess())
+        path.write_bytes(good)                                                                       # 고친 뒤 다음 턴: 그때 낸다
+        self.end_turn()
+        self.note(self.turn(env))
+
+    def test_cmd_hook_same_as_9d43676(self):                                                       # (k)
+        old = old_core("9d43676")
+        if not old:
+            self.skipTest("git show 9d43676:core/wl.py 불가")
+        self.folded_state(wait="x" * 3000)
+        full = self.full()
+        for tool in ("claude", "codex", "agy", "pi"):
+            for name, chars in (("미접힘", len(full) + 300), ("접힘", len(full) - 100), ("초과", 500)):
+                self.n += 1
+                session = f"k{self.n}"
+                use(self.root, session=session, tool=tool)
+                out = self.same_as_old(old, tool, session, self.lim(tool, chars=chars), cmd="hook", source="startup")
+                want = {"미접힘": "[Worklog 크기] 주입", "접힘": "생략 → show로 확인 (", "초과": "상한 초과("}[name]
+                self.assertIn(want, out, (tool, name))
+
+    def test_fit_injection_folded_line_without_numbers(self):                                      # (b) 보충: 숫자가 들지 않는 접힌 안내
+        wl = load_wl()
+        head, text, omitted = "H\n", "본문\n" * 700, ["오래된 열린 결정 6건(최근 20건만 남김)"]
+        lim = {"chars": 0, "bytes": None}
+        omit = f"[Worklog 생략] 주입 상한(agy {{n}}자)을 넘어 {omitted[0]} 생략 → show로 확인"
+        base = len(head) + len(omit.format(n="9,999")) + 1 + len(text)
+        lim["chars"] = base + len(f" ({self.NEAR})")                                                  # 숫자 없는 꼬리만 든다
+        with mock.patch.object(wl, "inject_limit", return_value=lim):
+            body, level, line = wl.fit_injection("agy", head, lambda level: (text, omitted), text, omitted)
+        self.assertEqual(level, 0)
+        self.assertEqual(line, f"[Worklog 크기] {self.NEAR}")
+        self.assertIn(f"생략 → show로 확인 ({self.NEAR})\n", body)
+        self.assertEqual(len(body), lim["chars"])
+
+    def test_agy_turn_note_core_fault_traced_on_stderr(self):                                      # 예외 범위: 그 밖의 예외도 훅은 통과
+        wl = load_wl()
+        env = self.near_case()
+        args = Namespace(tool="agy", root=str(self.root), root_explicit=False)
+        event = json.dumps({"conversationId": "c1", "workspacePaths": [str(self.root)], "invocationNum": 0, "initialNumSteps": 1})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(wl, "turn_size_note", side_effect=KeyError("x")), mock.patch.object(sys, "stdin", io.StringIO(event)), \
+                mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            wl.cmd_turn_start(args)
+        self.assertEqual(out.getvalue(), "{}\n")
+        self.assertIn("크기 안내를 건너뜀(KeyError", err.getvalue())
+        self.assertEqual(self.sess()["turn"], 1)
+        self.assertNotIn("size_noted", self.sess())
+
+
+class Release2390AgyStopTest(Base):
+    """2.39.0 fix: agy sends executionNum 0 for the Stop of every turn (measured 2026-11-24). agy_stop now lasts only until
+    the next new PreInvocation, so every turn's Stop is judged; a duplicate delivery (second hook registration) still is not."""
+    call, norm, same_as_old = Release2390AgyNoteTest.call, Release2390AgyNoteTest.norm, Release2390AgyNoteTest.same_as_old
+    BLOCK = "continue"
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.d = self.root / ".worklog"
+        self.ok(new_work(self.root, "t", session="s0"))
+        self.core = WL
+
+    def ev(self, cmd, twice=False, **event):
+        outs = []
+        for _ in range(2 if twice else 1):
+            r, out = self.call(cmd, core=self.core, **event)
+            self.assertEqual(r, 0, out)
+            outs.append(json.loads(out) if out.strip() else None)
+        return outs
+
+    def pre(self, inv, steps, twice=False):
+        return self.ev("turn-start", twice, invocationNum=inv, initialNumSteps=steps)
+
+    def stop(self, n=0, reason="NO_TOOL_CALL", twice=False):
+        return self.ev("stop-hook", twice, executionNum=n, terminationReason=reason, continuationActive=False, fullyIdle=True)  # 실측: 다시 돈 뒤에도 false
+
+    def sess(self):
+        return json.loads(session_file(self.root, "agy_c1").read_text())
+
+    def save(self, n):
+        r, out = run(self.root, "save", {"type": "REQUEST", "summary": f"턴 {n}", "quote": "q"}, session="c1", tool="agy")
+        self.assertEqual(r, 0, out)
+
+    def first_turn(self, twice=False):
+        self.ev("hook", twice)                                                                      # 새 대화의 SessionStart
+        self.pre(0, 1, twice)
+        use(self.root, session="c1", tool="agy")
+        self.save(1)
+        self.assertEqual(self.stop(twice=twice), [{}] * (2 if twice else 1))
+        return 4                                                                                     # 다음 턴의 initialNumSteps
+
+    def blocked_turn_with_reentry(self, steps, twice=False):
+        """A turn without save as agy runs it: Stop 0 blocks → agy goes on (new PreInvocation) → Stop 1 passes."""
+        self.pre(0, steps, twice)
+        out = self.stop(twice=twice)
+        self.assertEqual(out[0]["decision"], self.BLOCK, out)
+        if twice:
+            self.assertEqual(out[1], {})                                                             # 막은 Stop의 중복: 판정 없음
+        blocked = self.sess()["turn"]
+        self.pre(1, steps + 2, twice)
+        self.assertEqual(self.stop(1, twice=twice), [{}] * (2 if twice else 1))                     # 다시 막지 않는다
+        return blocked
+
+    def scenario_a(self, twice=False):
+        """The measured order (turn starts 0/1, 0/4, 0/7, 0/10, every Stop executionNum 0), first turn saved: turns 2–4 block once."""
+        steps = self.first_turn(twice)
+        got = []
+        for _ in range(3):
+            got.append(self.blocked_turn_with_reentry(steps, twice))
+            steps += 3
+        return got, self.sess()
+
+    def test_agy_stop_every_turn_judged(self):                                                     # (a)
+        got, s = self.scenario_a()
+        self.assertEqual(got, [3, 6, 9])                                                             # 막힌 턴 번호(agy는 Stop과 턴 시작이 하나씩 올린다)
+        self.assertEqual((s["turn"], s["in_turn"], s["blocked_turn"], s["agy_stop"]), (11, False, 9, 1))
+
+    def test_agy_stop_measured_order_without_reentry(self):                                        # (a) 보충: 재진입 없이 지시문 순서 그대로
+        self.first_turn()
+        outs = []
+        for steps in (4, 7, 10):
+            self.pre(0, steps)
+            outs.append(self.stop()[0])
+        # 막힌 뒤의 다음 PreInvocation은 재진입으로 본다(2.24.1 규칙 그대로): 셋째 턴은 그 규칙으로 통과, 넷째는 다시 막힘
+        self.assertEqual([o.get("decision") for o in outs], [self.BLOCK, None, self.BLOCK])
+        self.assertEqual(self.sess()["in_turn"], False)
+
+    def scenario_b(self, twice=False):
+        self.first_turn(twice)
+        for n, steps in ((2, 4), (3, 7), (4, 10)):
+            self.pre(0, steps, twice)
+            self.save(n)
+            self.assertEqual(self.stop(twice=twice), [{}] * (2 if twice else 1))
+            s = self.sess()
+            self.assertEqual((s["turn"], s["saved_turn"], s["in_turn"]), (2 * n, 2 * n - 1, False))  # save한 턴 = Stop 전의 턴
+        return self.sess()
+
+    def test_agy_stop_saved_turns_pass(self):                                                      # (b)
+        s = self.scenario_b()
+        self.assertEqual((s["turn"], s["blocked_turn"]), (8, 0))
+
+    def test_agy_stop_duplicate_registration(self):                                                # (c)
+        keys = ("turn", "saved_turn", "blocked_turn", "in_turn", "agy_stop", "agy_pre")
+        pick = lambda s: {k: s[k] for k in keys}
+        once = pick(self.scenario_a()[1])
+        self.setUp()
+        self.assertEqual(pick(self.scenario_a(twice=True)[1]), once)
+        self.setUp()
+        once = pick(self.scenario_b())
+        self.setUp()
+        self.assertEqual(pick(self.scenario_b(twice=True)), once)
+
+    def test_agy_stop_reentry_never_blocks_twice(self):                                            # (d)
+        for n, twice in ((1, False), (0, False), (1, True), (0, True)):                             # 실측은 1. 0도 다시 막지 않는다
+            self.setUp()
+            self.first_turn(twice)
+            self.pre(0, 4, twice)
+            self.assertEqual(self.stop(twice=twice)[0]["decision"], self.BLOCK)
+            self.pre(1, 6, twice)
+            self.assertEqual(self.stop(n, twice=twice), [{}] * (2 if twice else 1), (n, twice))   # 재진입의 Stop(1 또는 0)
+            s = self.sess()
+            self.assertEqual((s["turn"], s["blocked_turn"], s["in_turn"]), (5, 3, False), (n, twice))
+            self.pre(0, 9, twice)                                                                    # 다음 사용자 턴은 다시 판정된다
+            self.assertEqual(self.stop(twice=twice)[0]["decision"], self.BLOCK, (n, twice))
+
+    def stuck_session(self):
+        """The session 2.38.0 (07c1b45) leaves after two turns of the measured order (first turn saved), or None."""
+        old = old_core("07c1b45")
+        if not old:
+            return None
+        self.core = old
+        self.first_turn()
+        self.pre(0, 4)
+        self.assertEqual(self.stop(), [{}])                                                          # 2.38.0: 둘째 턴 Stop을 중복으로 버림
+        self.core = WL
+        return self.sess()
+
+    def test_agy_stop_stuck_old_session_recovers(self):                                            # (e)
+        s = self.stuck_session()
+        if s is None:
+            self.skipTest("git show 07c1b45:core/wl.py 불가")
+        self.assertEqual((s["turn"], s["in_turn"], s["agy_stop"], s["agy_pre"]), (3, True, 0, "0/4"))
+        self.assertNotIn("size_noted", s)
+        self.pre(0, 7)                                                                               # 다음 턴: in_turn이라 턴은 그대로
+        self.assertEqual((self.sess()["turn"], self.sess()["agy_stop"]), (3, None))
+        out = self.stop()[0]
+        self.assertEqual(out["decision"], self.BLOCK)                                                # 판정됨: 턴 3에 save 없음 → 한 번 막힘
+        self.assertEqual((self.sess()["in_turn"], self.sess()["blocked_turn"]), (False, 3))
+        self.pre(1, 9)
+        self.assertEqual(self.stop(1), [{}])                                                         # 재진입: 통과
+        self.pre(0, 12)
+        self.save(5)
+        self.assertEqual(self.stop(), [{}])                                                          # 그다음 턴부터 정상
+        self.assertEqual((self.sess()["turn"], self.sess()["saved_turn"]), (7, 6))
+
+    def test_old_cores_miss_the_stop(self):                                                        # (a)(e) 고치기 전 코어에서는 실패한다
+        old = old_core("9d43676")
+        if not old:
+            self.skipTest("git show 9d43676:core/wl.py 불가")
+        self.core = old
+        self.first_turn()
+        outs = []
+        for steps in (4, 7, 10):
+            self.pre(0, steps)
+            outs.append(self.stop()[0])
+        self.assertEqual(outs, [{}, {}, {}])                                                         # 9d43676: 하나도 막지 않는다
+        self.assertEqual((self.sess()["turn"], self.sess()["in_turn"]), (3, True))                  # 셋째 턴부터 오르지 않는다
+
+    def test_agy_stop_after_cancel_or_error(self):                                                 # (f)
+        for reason in ("USER_CANCELED", "ERROR"):
+            self.setUp()
+            self.first_turn()
+            self.pre(0, 4)
+            self.assertEqual(self.stop(reason=reason), [{}])                                         # 취소·오류: 막지 않고 세션 그대로
+            self.assertEqual((self.sess()["turn"], self.sess()["in_turn"], self.sess()["agy_stop"]), (3, True, None))
+            self.pre(0, 7)                                                                           # 다음 턴(같은 턴 번호로 이어짐, 지금과 같다)
+            self.assertEqual(self.sess()["turn"], 3)
+            self.assertEqual(self.stop()[0]["decision"], self.BLOCK, reason)                       # 그 Stop(0)은 판정된다
+
+    def test_agy_stop_turn_with_tool_calls(self):                                                  # (g)
+        self.first_turn()
+        for saved, start in ((False, 4), (True, 12)):                                              # 실측처럼 steps는 계속 오른다
+            base = self.sess()["turn"]
+            for inv, steps in ((0, start), (1, start + 2), (2, start + 4)):
+                self.pre(inv, steps)
+            self.assertEqual(self.sess()["turn"], base + 1)                                          # 턴은 한 번만
+            if saved:
+                self.save(base + 1)
+            out = self.stop()
+            self.assertEqual(out[0].get("decision"), None if saved else self.BLOCK, saved)
+            if not saved:
+                self.pre(3, start + 7)
+                self.assertEqual(self.stop(1), [{}])
+
+    def test_agy_stop_lets_turn_size_note_out_later(self):                                         # (h)
+        home = Path(tempfile.mkdtemp())
+        conf = home / "config.json"
+        conf.write_text(json.dumps({"update": "off"}))
+        env = {"WL_HOME": str(home)}
+        self.first_turn()
+        self.assertEqual(self.ev("turn-start", invocationNum=0, initialNumSteps=4, env=env), [{}])  # 둘째 턴: 문턱 아래
+        self.save(2)
+        self.assertEqual(self.stop(), [{}])
+        self.assertEqual(run(self.root, "show", session="s0")[0], 0)
+        r, out = run(self.root, "save", {"type": "REQUEST", "summary": "키움", "quote": "q", "waiting": ["x" * 3000]}, session="s0")
+        self.assertEqual(r, 0, out)
+        use(self.root, session="f1", tool="agy")
+        off = Path(tempfile.mkdtemp())
+        (off / "config.json").write_text(json.dumps({"update": "off", "inject_limit": "off"}))
+        r, out = self.call("hook", session="f1", env={"WL_HOME": str(off)})
+        size = len(json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"])
+        conf.write_text(json.dumps({"update": "off", "inject_limit": {"agy": {"chars": size + 150, "bytes": None}}}))
+        out = self.ev("turn-start", invocationNum=0, initialNumSteps=7, env=env)[0]                 # 셋째 턴: 조건을 만족
+        self.assertIn("[Worklog 크기] 주입 ", out["injectSteps"][0]["systemMessage"]["systemMessage"])
+        run(self.root, "show", session="c1", tool="agy")                                             # s0의 사건을 읽은 뒤 저장
+        self.save(3)
+        self.assertEqual(self.stop(), [{}])
+        self.assertEqual(self.ev("turn-start", invocationNum=0, initialNumSteps=10, env=env), [{}])  # 넷째 턴: 한 번만
+        self.assertEqual(self.sess()["turn"], 7)
+
+    def test_other_tools_stop_and_turn_start_as_before(self):                                      # (i)
+        old = old_core("9d43676")
+        if not old:
+            self.skipTest("git show 9d43676:core/wl.py 불가")
+        env = {"WL_HOME": str(TEST_HOME)}
+        for tool in ("claude", "codex", "pi"):
+            use(self.root, session="k1", tool=tool)
+            for cmd, event in (("turn-start", {"prompt_id": "p1"}), ("stop-hook", {"stop_hook_active": False}),
+                               ("turn-start", {"prompt_id": "p2"}), ("stop-hook", {"stop_hook_active": True})):
+                self.same_as_old(old, tool, "k1", env, cmd=cmd, **event)
+                self.call(cmd, tool=tool, session="k1", env=env, **event)                           # 다음 비교의 상태로 진행
+
+    def test_agy_stop_measured_two_registrations(self):                                            # 2026-11-24 실측(AGY-STOP-PROBE-2) 순서
+        """Two registrations run one after the other; a Stop the first answers with continue is not sent to the second, and
+        agy goes on at once (PreInvocation invocationNum 1, then Stop executionNum 1, continuationActive false)."""
+        keys = ("turn", "blocked_turn", "agy_stop", "saved_turn")
+        results = []
+        for k in (1, 2):
+            self.setUp()
+            self.ev("hook", k == 2)
+            blocks, steps = [], 1
+            for n, saved in enumerate((True, False, False, True, False), 1):
+                for _ in range(k):
+                    self.pre(0, steps)
+                if n == 1:
+                    use(self.root, session="c1", tool="agy")
+                if saved:
+                    self.save(n)
+                first = self.stop()[0]                                                               # 앞 등록
+                blocked = first.get("decision") == self.BLOCK
+                if not blocked and k == 2:
+                    self.assertEqual(self.stop(), [{}])                                              # 통과한 Stop은 뒤 등록에도 온다
+                if blocked:                                                                          # 막은 Stop은 뒤 등록에 오지 않는다
+                    for _ in range(k):
+                        self.pre(1, steps + 3)
+                    self.assertEqual(self.stop(1, twice=k == 2), [{}] * k)
+                blocks.append(int(blocked))
+                steps += 6
+            s = self.sess()
+            results.append((blocks, {x: s[x] for x in keys}))
+        self.assertEqual(results[0][0], [0, 1, 1, 0, 1])
+        self.assertEqual(results[1], results[0])                                                     # 등록 2개 = 등록 1개
+
+    # --- 2.39.0 r3: 늦게 온 중복 Stop과 실측하지 않은 변형 ---
+    def blocked(self, out):
+        return out[0].get("decision") == self.BLOCK
+
+    def user_turn_late_dup(self, steps, rerun_inv=1, rerun_n=1):
+        """A user turn without save: S0 blocks; agy re-runs (PreInvocation rerun_inv); the blocked S0 is delivered again late
+        (after that PreInvocation); then the re-run's own Stop (rerun_n). Returns how many of the three Stops blocked."""
+        self.pre(0, steps)
+        n = int(self.blocked(self.stop()))
+        self.pre(rerun_inv, steps + 2)
+        n += int(self.blocked(self.stop(0)))                                                         # 늦은 중복 S0
+        n += int(self.blocked(self.stop(rerun_n)))                                                   # 다시 돈 턴의 진짜 Stop
+        return n
+
+    def test_agy_late_duplicate_stop_blocks_once(self):                                            # 필수 2: 늦은 중복 한 번
+        self.first_turn()
+        self.assertEqual(self.user_turn_late_dup(4), 1)
+        s = self.sess()
+        self.assertEqual((s["turn"], s["blocked_turn"], s["in_turn"]), (6, 3, False))               # 늦은 중복도 S1도 보호 단계(agy_hold)로 통과
+        self.pre(0, 9)                                                                               # 다음 사용자 턴: 정상 판정
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_agy_late_duplicate_every_block_once_per_user_turn(self):                              # 필수 2: 지연이 막을 때마다 되풀이
+        self.first_turn()
+        self.assertEqual([self.user_turn_late_dup(steps) for steps in (4, 9, 14, 19)], [1, 1, 1, 1])
+
+    def test_agy_variant_rerun_stop_zero(self):                                                    # (가) 다시 돈 뒤의 Stop이 0: 문제 없음
+        self.first_turn()
+        self.pre(0, 4)
+        self.assertTrue(self.blocked(self.stop()))
+        self.pre(1, 6)
+        self.assertEqual(self.stop(0), [{}])                                                         # 새 Stop으로 판정되어 보호로 통과
+        self.assertEqual((self.sess()["turn"], self.sess()["in_turn"]), (5, False))
+        self.pre(0, 9)
+        self.assertTrue(self.blocked(self.stop()))                                                   # 다음 사용자 턴은 정상 판정
+
+    def test_agy_variant_passed_dup_after_next_turn(self):                                         # (나) 통과한 Stop의 중복이 다음 턴 시작 뒤
+        self.first_turn()                                                                            # 턴 1 통과(S0)
+        self.pre(0, 4)
+        out = self.stop()                                                                            # 통과한 S0의 늦은 중복(다음 턴 시작 뒤)
+        self.assertTrue(self.blocked(out))                                                           # 최악: 작업 전에 한 번 막힘(끝난 Stop에 대한 답)
+        self.assertEqual(self.stop(), [{}])                                                          # 이 턴의 진짜 S0은 중복으로 버려진다
+        self.pre(0, 7)
+        self.assertEqual(self.stop(), [{}])                                                          # 막힌 뒤로 보아 통과: 확인이 빠짐
+        self.pre(0, 10)
+        self.assertTrue(self.blocked(self.stop()))                                                   # 그 뒤 정상
+        self.pre(1, 12)                                                                              # agy가 다시 돎
+        self.assertEqual(self.stop(1), [{}])
+        self.pre(0, 15)
+        self.assertTrue(self.blocked(self.stop()))                                                   # 계속 정상
+
+    def test_agy_variant_rerun_invocation_zero(self):                                              # (다) 다시 도는 PreInvocation이 0
+        self.first_turn()
+        self.assertEqual(self.user_turn_late_dup(4, rerun_inv=0), 1)                                 # 늦은 중복이 판정돼 통과해도 S1은 보호 단계로 통과
+        self.pre(0, 9)
+        self.assertTrue(self.blocked(self.stop()))
+        self.setUp()
+        self.first_turn()
+        self.assertEqual([self.user_turn_late_dup(s, rerun_inv=0) for s in (4, 9, 14)], [1, 1, 1])  # 되풀이돼도 사용자 턴마다 한 번
+        self.setUp()
+        self.first_turn()
+        self.pre(0, 4)
+        self.assertTrue(self.blocked(self.stop()))
+        self.pre(0, 6)                                                                               # 늦은 중복 없이 0으로 다시 돎
+        self.assertEqual(self.stop(1), [{}])
+
+    def test_agy_variant_rerun_with_tool_calls(self):                                              # (라) 다시 돈 턴에 도구 호출 여러 번
+        self.first_turn()
+        self.pre(0, 4)
+        self.assertTrue(self.blocked(self.stop()))
+        for inv, steps in ((1, 6), (2, 8), (3, 10)):
+            self.pre(inv, steps)
+        self.assertEqual(self.stop(0), [{}])                                                         # 늦은 중복: 보호로 통과
+        self.assertEqual(self.stop(1), [{}])                                                         # 보호 단계로 통과
+        self.assertEqual((self.sess()["turn"], self.sess()["in_turn"]), (6, False))
+
+    def test_agy_any_delivery_order_never_loops(self):                                             # 무한 반복 없음: 변형 조합 전체
+        """agy re-runs only while the Stop it waits for answers continue. For every combination of the re-run's invocationNum
+        (0 or 1), a late copy of each blocked Stop (or none, its answer counted too), the re-run's PreInvocation delivered once
+        or twice and the re-run Stop's number (0, 1 or rising): the message is blocked exactly once (up to 9 re-runs) and the
+        next user message is judged (blocked again without save)."""
+        import itertools
+        for rerun_inv, late, twice, rerun_n in itertools.product((0, 1), (False, True), (False, True), ("0", "1", "rising")):
+            case = (rerun_inv, late, twice, rerun_n)
+            self.setUp()
+            steps = self.first_turn() + 3
+            self.pre(0, steps - 3)
+            first = self.blocked(self.stop())
+            self.assertTrue(first, case)                                                             # 첫 막힘이 실제로 일어난다
+            blocks, waited = 1, True
+            for k in range(1, 10):
+                if not waited:                                                                       # 기다린 Stop이 통과: agy가 멈춘다
+                    break
+                self.pre(rerun_inv, steps, twice)
+                steps += 2
+                if late:
+                    blocks += int(self.blocked(self.stop(0)))                                        # 늦은 사본의 답도 센다
+                n = {"0": 0, "1": 1, "rising": k}[rerun_n]
+                waited = self.blocked(self.stop(n))
+                blocks += int(waited)
+            self.assertEqual(blocks, 1, case)
+            self.pre(0, steps + 1)
+            self.assertTrue(self.blocked(self.stop()), case)                                        # 다음 메시지는 판정된다
+
+    def test_agy_interleaved_late_copies_block_once(self):                                         # 재확인 반례: A·B가 엇갈린 순서
+        """Two registrations A and B, no save: Stop 0 (A) blocks → re-run PreInvocation 1 (A) → the blocked Stop 0 late at B →
+        the same PreInvocation late at B (a key already seen) → the re-run's Stop 1 (A). Before 2.39.0's hold the late copies
+        inflated the turn counter and Stop 1 was blocked again (seven blocks in six rounds). Now each message is blocked once."""
+        steps = self.first_turn()
+        for _ in range(4):
+            self.pre(0, steps, twice=True)
+            self.assertTrue(self.blocked(self.stop()))                                              # A가 막음(B에는 오지 않음)
+            self.pre(1, steps + 2)                                                                   # A
+            self.assertEqual(self.stop(0), [{}])                                                     # 늦은 S0 (B)
+            self.pre(1, steps + 2)                                                                   # 늦은 P1 (B): 이미 본 키
+            self.assertEqual(self.stop(1), [{}])                                                     # 다시 돈 Stop (A): 다시 막지 않음
+            self.assertEqual(self.stop(1), [{}])                                                     # 그 사본 (B)
+            steps += 5
+
+    def test_agy_late_first_preinvocation_after_block(self):                                       # 번호 0 PreInvocation의 늦은 사본
+        steps = self.first_turn()
+        self.pre(0, steps)                                                                           # A
+        self.assertTrue(self.blocked(self.stop()))
+        turn = self.sess()["turn"]
+        self.pre(0, steps)                                                                           # B로 늦게: 보호를 풀지 않는다
+        self.assertEqual((self.sess()["turn"], self.sess()["agy_hold"]), (turn, "blocked"))
+        self.pre(1, steps + 2)
+        self.assertEqual(self.stop(1), [{}])
+        self.pre(1, steps + 2)                                                                       # 다시 돈 키와 첫 키의 늦은 사본
+        self.pre(0, steps)
+        self.assertEqual(self.sess()["agy_hold"], "passed")
+        self.pre(0, steps + 5)                                                                       # 다음 사용자 메시지
+        self.assertEqual(self.sess()["agy_hold"], "clear")
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_agy_stop_without_rerun_then_new_message(self):                                        # 권고의 순서: 받아들인 확인 빠짐
+        """Stop 0 blocks, then a Stop 1 passes with no PreInvocation between, then a PreInvocation 0 and its Stop. The
+        PreInvocation cannot be told from a re-run numbered 0, so that Stop passes (9d43676 blocked it: one check fewer); the
+        message after is judged. Clearing the hold there would block a re-run numbered 0 twice."""
+        steps = self.first_turn()
+        self.pre(0, steps)
+        self.assertTrue(self.blocked(self.stop()))
+        self.assertEqual(self.stop(1), [{}])
+        self.assertEqual(self.sess()["agy_hold"], "blocked")
+        self.pre(0, steps + 2)
+        self.assertEqual(self.stop(), [{}])
+        self.pre(0, steps + 5)
+        self.assertTrue(self.blocked(self.stop()))
+
+    def test_agy_hold_from_old_core_mid_block(self):                                               # 옛 코어가 막은 메시지를 이어받음
+        """An earlier core blocked the message (its session file has no agy_hold); this core takes over right after the block,
+        after the re-run's PreInvocation or after a late copy of the blocked Stop. Registrations A and B, as measured numbers
+        except the blocked Stop (5, so that the earlier cores' stale-number defect does not hide the block): the re-run
+        PreInvocation 1 (A·B), the blocked Stop late at B, the re-run's Stop 1 (A) passes; the next message without save is
+        blocked once. Before agy_hold_of the file got only the 2.24.0 rule and Stop 1 was blocked a second time."""
+        for tag in ("9d43676", "07c1b45"):
+            old = old_core(tag)
+            if not old:
+                self.skipTest(f"git show {tag}:core/wl.py 불가")
+            for switch in ("block", "rerun", "late", "back"):                                       # back: 새 → 옛(다시 씀) → 새
+                case = (tag, switch)
+                self.setUp()
+                self.core = WL if switch == "back" else old
+                steps = self.first_turn()
+                self.pre(0, steps, twice=True)
+                self.assertTrue(self.blocked(self.stop(5)), case)
+                self.core = {"block": WL, "back": old}.get(switch, old)
+                self.pre(1, steps + 2, twice=True)
+                if self.core == old:
+                    self.assertNotIn("agy_hold", self.sess(), case)                                  # 옛 코어는 이 키를 모른다(다시 쓰면 빠짐)
+                self.core = WL if switch in ("rerun", "back") else self.core
+                self.assertEqual(self.stop(5), [{}], case)                                           # 막은 Stop의 늦은 사본 (B)
+                self.core = WL
+                self.assertEqual(self.stop(1), [{}], case)                                           # 다시 돈 Stop (A): 다시 막지 않음
+                self.pre(0, steps + 5, twice=True)
+                self.assertTrue(self.blocked(self.stop()), case)                                    # 다음 메시지는 한 번 막힘
+                self.pre(1, steps + 7)
+                self.assertEqual(self.stop(1), [{}], case)
+                self.assertEqual(self.sess()["agy_hold"], "passed", case)
+
+    def test_agy_hold_from_old_core_two_turns_in_turn(self):                                       # 재확인 4의 반례: 막은 턴 + 2, 턴 안
+        """Registrations A and B, measured numbers, no save, the earlier core first. Message 1: S0 blocks, the re-run's S1
+        passes and its copy at B comes two events late. Message 2: P0's copy at B comes one event late; S0 (A) blocks, then the
+        two late copies arrive (turn = blocked_turn + 2, in a turn). This core takes over at the re-run PreInvocation: the
+        re-run's Stop passes and message 3 is blocked once (before agy_hold_of read that state as "rerun": blocked twice)."""
+        for tag in ("9d43676", "07c1b45"):
+            old = old_core(tag)
+            if not old:
+                self.skipTest(f"git show {tag}:core/wl.py 불가")
+            self.setUp()
+            self.core = old
+            got = []
+            self.ev("hook", twice=True)
+            self.pre(0, 1, twice=True)                                                               # 메시지 1
+            got.append(self.stop(twice=True))
+            self.pre(1, 3, twice=True)
+            got.append(self.stop(1))                                                                 # A. B 사본은 두 이벤트 늦게
+            self.pre(0, 5)                                                                           # 메시지 2, A. B 사본은 한 이벤트 늦게
+            got.append(self.stop(twice=True))
+            got.append(self.stop(1))                                                                 # 메시지 1 S1의 늦은 사본
+            self.pre(0, 5)                                                                           # P0의 늦은 사본
+            s = self.sess()
+            self.assertEqual((s["turn"] - s["blocked_turn"], s["in_turn"]), (2, True), tag)
+            self.core = WL                                                                           # 여기서 바꾼다
+            self.pre(1, 7, twice=True)
+            got.append(self.stop(1, twice=True))                                                     # 다시 돈 진짜 Stop: 통과해야 한다
+            self.pre(0, 9, twice=True)                                                               # 메시지 3
+            got.append(self.stop(twice=True))
+            self.pre(1, 11, twice=True)
+            got.append(self.stop(1, twice=True))
+            flat = [int(self.blocked([o])) if o else 0 for out in got for o in out]
+            self.assertEqual(flat, [1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0], tag)
+
+    def test_agy_switch_core_between_messages(self):                                               # 보통의 업데이트: 메시지 사이에 바꿈
+        for tag in ("9d43676", "07c1b45"):
+            old = old_core(tag)
+            if not old:
+                self.skipTest(f"git show {tag}:core/wl.py 불가")
+            for ended in ("saved", "blocked"):
+                case = (tag, ended)
+                self.setUp()
+                self.core = old
+                steps = self.first_turn()
+                if ended == "blocked":                                                               # 옛 코어가 막고 다시 돈 Stop이 통과
+                    self.pre(0, steps)
+                    self.assertTrue(self.blocked(self.stop(5)), case)
+                    self.pre(1, steps + 2)
+                    self.assertEqual(self.stop(6), [{}], case)
+                    steps += 5
+                self.core = WL
+                held = self.sess().get("agy_hold")
+                self.pre(0, steps)
+                self.assertTrue(self.blocked(self.stop()), case)                                    # 새 코어의 첫 메시지: 한 번 막힘
+                self.pre(1, steps + 2)
+                self.assertEqual(self.stop(1), [{}], case)
+                self.pre(0, steps + 5)
+                self.assertTrue(self.blocked(self.stop()), case)                                    # 그다음도 판정
+                self.assertIsNone(held, case)
+
+    @unittest.skipUnless(os.environ.get("WL_AGY_ORDER"), "WL_AGY_ORDER=1일 때만(전수 열거, 지연 1개 약 2분)")
+    def test_agy_order_model_enumeration(self):
+        r = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("agy_order_model.py")), "--delays",
+                            os.environ.get("WL_AGY_ORDER_DELAYS", "1")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_agy_invocation_num_never_restarts(self):                                              # (바) 실측(0으로 돌아감)과 다른 가정: 막힘 1번 뒤 0이 올 때까지 통과
+        self.ev("hook")
+        self.pre(0, 1)
+        use(self.root, session="c1", tool="agy")
+        self.save(1)
+        self.assertEqual(self.stop(), [{}])
+        self.pre(1, 4)                                                                               # 메시지 2: 1 → (막힘) → 2
+        self.assertTrue(self.blocked(self.stop()))
+        self.pre(2, 6)
+        self.assertEqual(self.stop(1), [{}])
+        self.pre(3, 9)                                                                               # 메시지 3: 3, save 함
+        self.save(3)
+        self.assertEqual(self.stop(), [{}])
+        self.pre(4, 12)                                                                              # 메시지 4: 4, save 안 함
+        self.assertEqual(self.stop(), [{}])                                                          # 받아들인 한계: 0이 오지 않아
+        self.pre(5, 14)                                                                              # 막힘 뒤의 보호가 풀리지 않는다
+        self.assertEqual(self.stop(), [{}])                                                          # (확인이 빠지는 쪽, 반복 없음)
+        self.pre(0, 17)                                                                              # 0이 오면 다시 판정
+        self.assertTrue(self.blocked(self.stop()))
+        self.setUp()
+        s = self.stuck_session()                                                                     # 굳은 옛 세션에서 시작해도
+        if s is None:
+            self.skipTest("git show 07c1b45:core/wl.py 불가")
+        self.pre(5, 7)
+        self.assertTrue(self.blocked(self.stop()))                                                   # 그 Stop(0)은 판정된다
+        self.pre(6, 9)
+        self.assertEqual(self.stop(1), [{}])
+
+    def flows_after_block(self, flow, rising):
+        """Blocks of the next two user messages (no save) after one blocked message and `flow`: "no-rerun" (the host does
+        not re-run), "rerun-cancel" (re-run, then a cancelled Stop), "rerun-save" (re-run that saves). Stop numbers as
+        measured (0 per message, 1 for the re-run), or rising through the conversation so that 9d43676 is not tripped by its
+        old defect."""
+        self.first_turn()
+        num = iter(range(10, 100)) if rising else None
+        n = lambda k: next(num) if rising else k
+        self.pre(0, 4)
+        self.assertTrue(self.blocked(self.stop(n(0))))
+        if flow != "no-rerun":
+            self.pre(1, 6)
+            if flow == "rerun-save":
+                self.save(30)
+            out = self.stop(n(1), reason="USER_CANCELED" if flow == "rerun-cancel" else "NO_TOOL_CALL")
+            self.assertEqual(out, [{}])
+        got = []
+        for steps in (9, 12):
+            self.pre(0, steps)
+            got.append(int(self.blocked(self.stop(n(0)))))
+        return got
+
+    def test_agy_hold_loses_no_check_vs_9d43676(self):                                             # 보호 때문에 새로 빠지는 확인이 없다
+        old = old_core("9d43676")
+        want = {"no-rerun": [0, 1], "rerun-cancel": [0, 1], "rerun-save": [1, 0]}                    # 막은 뒤 다시 돌지 않거나 취소되면
+        for flow in want:                                                                            # 다음 메시지는 2.24.0부터 통과했다
+            got = []
+            for core, rising in ((WL, False), (WL, True), *(((old, True),) if old else ())):
+                self.setUp()
+                self.core = core
+                got.append(self.flows_after_block(flow, rising))
+            self.assertEqual(got, [want[flow]] * len(got), flow)
